@@ -1,6 +1,6 @@
 {
   "name": "agent-loop-panel",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Live progress of the current agent-loop run above the prompt, from the agents' own transcripts; a full pane on /agent-loop-panel.",
   "types": "./types/index.d.ts",
   "license": "MIT",

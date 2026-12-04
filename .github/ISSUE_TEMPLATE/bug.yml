@@ -12,7 +12,7 @@ body:
     attributes:
       label: agent-loop version
       description: The `version` in `.claude-plugin/plugin.json`, or the release you installed.
-      placeholder: 0.10.0
+      placeholder: 0.10.1
     validations:
       required: true
   - type: input

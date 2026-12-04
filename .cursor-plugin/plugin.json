@@ -1,7 +1,7 @@
 {
   "name": "agent-loop",
   "displayName": "agent-loop",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Run your sprint's tickets in parallel: each ticket is planned, built, checked by independent reviewers and fixed until they agree, and you approve only the pull requests. Trello, Jira, GitHub Projects or a local file. Experimental outside Claude Code.",
   "author": {
     "name": "Juraj Sulimanović"

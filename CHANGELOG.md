@@ -3,6 +3,22 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org/); before 1.0, a
 minor version can change configuration keys, and its entry says how to update.
 
+## 0.10.1 (2026-12-04)
+
+### Fixed
+
+- `/agent-loop:sprint` started the Workflow instead of the sprint skill, with the ticket ids as
+  its arguments, because both were named `agent-loop:sprint`. The workflow is now
+  `agent-loop:sprint-loop`. Started directly, it says to use the skill instead of failing with
+  a JSON parse error.
+- Workflow runs no longer depend on an agent copying the run data (often over 100 KB) into the
+  tool call, which arrived broken and stopped the run before its first agent. `wf start` writes
+  `runs/<run id>/workflow.js` with the arguments inside, and the skill starts it by path.
+  `wf build <run>` carries a `--plan` run on into implementation.
+- The panel showed a Workflow run that never attached as "running", with every ticket queued,
+  forever. After 15 minutes without a sign of life it now reads as stalled ("never attached"),
+  and it leaves the band 30 minutes after its last activity, like a finished run.
+
 ## 0.10.0 (2026-11-25)
 
 The first public release.
