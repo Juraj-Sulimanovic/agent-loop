@@ -1,8 +1,8 @@
 export const meta = {
-  name: 'sprint',
+  name: 'sprint-loop',
   description: 'Plan, implement, review and fix a batch of tickets in parallel worktrees, ending with a reviewed change (committed locally by default) and a handoff note per ticket',
   whenToUse:
-    'Invoked by the agent-loop sprint and ticket skills in Claude Code. Requires the JSON that `agentloop.py wf start` prints (prompts, schemas, project, tickets, run). With `commitAtHandoff` on, `wf handoff` commits each ready ticket locally; otherwise the change stays staged. Never pushes; the ship skill does that after the user confirms.',
+    'Not for direct use: the agent-loop sprint and ticket skills start it from the per-run script that `agentloop.py wf start` writes (the arguments are inside it). With `commitAtHandoff` on, `wf handoff` commits each ready ticket locally; otherwise the change stays staged. Never pushes; the ship skill does that after the user confirms.',
   phases: [
     { title: 'Plan', detail: 'one planner per ticket, in its worktree' },
     { title: 'Build', detail: 'implement, then fix what the review confirmed' },
@@ -15,9 +15,23 @@ export const meta = {
 // schemas come from the plugin's prompts/ folder through the args, so both engines say the same
 // thing. Work that needs files or git (checks, snapshots, handoff notes) goes to `agentloop.py wf`.
 
-const A = typeof args === 'string' ? JSON.parse(args) : args
+// `agentloop.py wf start` writes <runDir>/workflow.js: this file with RUN_ARGS inlined after meta,
+// so nobody copies the (large) arguments by hand. `args` is the fallback for tests and old callers.
+const START_HINT = 'Start it with the agent-loop sprint skill (/agent-loop:sprint <ids>), which runs `agentloop.py wf start` and launches the script that command writes.'
+function readArgs(raw) {
+  if (raw && typeof raw === 'object') return raw
+  if (typeof raw !== 'string' || !raw.trim().startsWith('{')) {
+    throw new Error(`The sprint workflow got ${JSON.stringify(String(raw ?? '')).slice(0, 80)} as its arguments, not the run data. ${START_HINT}`)
+  }
+  try {
+    return JSON.parse(raw)
+  } catch (e) {
+    throw new Error(`The sprint workflow's arguments are not valid JSON (${e.message}). ${START_HINT}`)
+  }
+}
+const A = readArgs(typeof RUN_ARGS === 'undefined' ? args : RUN_ARGS)
 if (!A || !A.prompts || !A.schemas || !Array.isArray(A.tickets) || !A.tickets.length) {
-  throw new Error('sprint workflow requires the JSON `agentloop.py wf start` prints')
+  throw new Error(`The sprint workflow's arguments lack the run data (prompts, schemas, tickets). ${START_HINT}`)
 }
 const P = A.project
 const S = A.schemas

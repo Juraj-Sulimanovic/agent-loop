@@ -66,6 +66,19 @@ class Repo(unittest.TestCase):
         self.run_dir = Path(args["runDir"])
         return args
 
+    def test_wf_start_writes_the_script_and_wf_build_turns_planning_off(self):
+        a = self.start("1", "--plan")
+        script = Path(a["script"])
+        self.assertEqual(script, self.run_dir / "workflow.js")
+        text = script.read_text()
+        self.assertTrue(text.startswith("export const meta = {"))
+        self.assertIn('const RUN_ARGS = {"run": "' + self.run_id, text)
+        self.assertIn('"planOnly": true', text)
+        out = json.loads(self.cli("wf", "build", self.run_id))
+        self.assertEqual(out["script"], str(script))
+        self.assertIn('"planOnly": false', script.read_text())
+        self.assertFalse(json.loads((self.run_dir / "run.json").read_text())["planOnly"])
+
     def worktree(self, tid):
         return self.tmp / "app-worktrees" / tid
 

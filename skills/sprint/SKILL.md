@@ -37,15 +37,19 @@ shows its own progress view: the phases, each agent, and keys to look inside and
    $AL wf start <ids...> > <scratch>/wf-args.json        # add --plan if the user asked for --plan
    ```
 
-   It writes skipped tickets to stderr. Report them.
-2. Read `<scratch>/wf-args.json` and start the workflow with its content as the arguments (the
-   JSON object itself, not a string):
+   It writes skipped tickets to stderr. Report them. It also writes `<runDir>/workflow.js`: the
+   workflow with this run's arguments already inside. Read only `run`, `runDir` and `script`
+   from the output (for example `python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); print(a["run"], a["runDir"], a["script"])' <scratch>/wf-args.json`).
+   Do not read the whole file into the conversation.
+2. Start the workflow from that script, with no `args`:
 
    ```
-   Workflow({ name: "agent-loop:sprint", args: <the JSON object> })
+   Workflow({ scriptPath: "<script>" })
    ```
 
-   Asking for this skill is the user's approval to run it.
+   Never paste the arguments into the call, and never start the `agent-loop:sprint-loop`
+   workflow by name: the script already holds the run data, and a hand-copied 100 KB JSON
+   object arrives broken. Asking for this skill is the user's approval to run it.
 
    The tool returns at once with a `Run ID` and a `Transcript dir`. Record them, so the
    agent-loop panel can show what each agent does while the run continues:
@@ -53,9 +57,11 @@ shows its own progress view: the phases, each agent, and keys to look inside and
    ```bash
    $AL wf attach <run> --wf <Run ID> --transcripts <Transcript dir>
    ```
-3. When the workflow returns, write its result to `<runDir>/summary.json` (`runDir` is in the
-   arguments) and run `$AL wf finish <run>`. The status skill, `findings` and the panel then see
-   the run.
+
+   If the workflow fails within seconds, read its error, then launch the same `script` again.
+   Do not run `wf start` again: each call prepares a new run, and the unused ones stay behind.
+3. When the workflow returns, write its result to `<runDir>/summary.json` and run
+   `$AL wf finish <run>`. The status skill, `findings` and the panel then see the run.
 
 **Without the Workflow tool (Codex, Cursor),** run the loop in the background:
 
@@ -85,7 +91,7 @@ Then refer the user to the ship skill for the ready tickets.
 After a `--plan` run, show the summary and the files of each plan (`summary.plans`). Ask if the
 user wants to continue. If yes:
 
-- **Workflow:** start the workflow again with the same arguments, `planOnly` set to `false`, and
-  `resumeFromRunId` set to the first workflow's run id. It reuses the plans and starts the
-  implementation.
+- **Workflow:** run `$AL wf build <run>`. It rewrites the run's `workflow.js` with `planOnly`
+  off. Then start `Workflow({ scriptPath: "<script>", resumeFromRunId: "<the first workflow's Run ID>" })`.
+  It reuses the plans and starts the implementation.
 - **Runner:** run `$AL run --resume <run> --build --detach`.

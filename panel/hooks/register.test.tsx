@@ -153,6 +153,7 @@ const TRANSCRIPTS: Record<string, { label: string; phase: string; mtimeMs: numbe
 }
 
 let unlinked = false
+let runAgeMs = 600000 // how long ago run.json was written
 
 function workflowProject(on: any) {
   on('session.root', () => ({ value: '/repo' }))
@@ -180,7 +181,7 @@ function workflowProject(on: any) {
     }
     return { value: [{ name: 'run.json', kind: 'file', size: 1, mtimeMs: NOW - 600000, isLink: false }] }
   })
-  on('fs.stat', () => ({ value: { kind: 'file', size: 1, mtimeMs: NOW - 600000, isLink: false } }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 1, mtimeMs: NOW - runAgeMs, isLink: false } }))
   on('fs.read', (_: unknown, e: any) => {
     if (e.path === `${WF_RUN}/run.json`) {
       return { value: JSON.stringify({
@@ -225,5 +226,22 @@ test('a Workflow run without its transcript link says so instead of looking stal
     await band.unmount()
   } finally {
     unlinked = false
+  }
+})
+
+test('a Workflow run that never attached shows as stalled, not running with every ticket queued', async ($, on) => {
+  unlinked = true
+  runAgeMs = 20 * 60 * 1000
+  try {
+    workflowProject(on)
+    await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+    const band = await $.ui.mount({ ...BAND(8), surface: 'terminal' })
+    const header = (await band.find({ type: 'Text', text: /agent-loop/ }))?.text
+    expect(header).toMatch(/no progress for 15 min \(stopped\?\) · never attached: the Workflow probably failed to start/)
+    expect(header).not.toMatch(/running/)
+    await band.unmount()
+  } finally {
+    unlinked = false
+    runAgeMs = 600000
   }
 })

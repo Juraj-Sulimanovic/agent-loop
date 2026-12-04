@@ -372,7 +372,8 @@ To decrease the cost, decrease `review.lenses`, set `review.verify` to `false`, 
 There are two engines for the same loop. They use the same prompts, review and handoff notes:
 
 - **Claude Code:** a Workflow (`workflows/sprint.js`). `agentloop.py wf start` prepares the
-  tickets and gives the workflow its arguments. Steps that need files or git go to
+  tickets and writes `runs/<run id>/workflow.js`, the workflow with the run's arguments inside,
+  which the skill starts by path. Steps that need files or git go to
   `agentloop.py wf checks` and `wf handoff`.
 - **Codex, Cursor, a terminal:** `agentloop.py run`. It runs each stage with the tool that the
   configuration names. With `--detach`, it runs in the background.

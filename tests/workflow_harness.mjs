@@ -1,13 +1,17 @@
 // Runs workflows/sprint.js with a scripted fake agent, the way Claude Code's Workflow tool would,
 // and prints what happened as JSON for tests/test_workflow.py to check.
 //
-//   node tests/workflow_harness.mjs <args.json> <scenario>
+//   node tests/workflow_harness.mjs <args.json | -> <scenario> [script.js] [--raw]
+//
+// `-` passes no args (a script from `wf start` holds its own); --raw passes the file's text as a
+// string, the way a mistyped Workflow call does.
 
 import { readFileSync } from 'node:fs'
 
-const [argsPath, scenario] = process.argv.slice(2)
-const args = JSON.parse(readFileSync(argsPath, 'utf8'))
-const src = readFileSync(new URL('../workflows/sprint.js', import.meta.url), 'utf8').replace(/^export const meta/m, 'const meta')
+const [argsPath, scenario, scriptPath, raw] = process.argv.slice(2)
+const args = argsPath === '-' ? undefined : raw === '--raw' ? readFileSync(argsPath, 'utf8') : JSON.parse(readFileSync(argsPath, 'utf8'))
+const src = readFileSync(scriptPath && scriptPath !== '-' ? scriptPath : new URL('../workflows/sprint.js', import.meta.url), 'utf8')
+  .replace(/^export const meta/m, 'const meta')
 const AsyncFunction = (async () => {}).constructor
 
 const calls = [], prompts = {}, logs = []

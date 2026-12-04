@@ -239,12 +239,17 @@ async function load($: EngineInterface): Promise<Snapshot | null> {
   const now = await $.clock.now()
   const started = Date.parse(run.started ?? run.created ?? '') || newest.mtimeMs
 
+  const state = run.finished ? 'finished' : now - activityMs > STALLED_MS ? 'stalled' : 'running'
   return {
     runId: run.id ?? newest.name,
-    state: run.finished ? 'finished' : !isUnlinked && now - activityMs > STALLED_MS ? 'stalled' : 'running',
-    note: isUnlinked && !run.finished ? 'no transcript link: run `agentloop.py wf attach`' : '',
+    // An unlinked run that stays quiet this long never started: its Workflow failed before `wf attach`.
+    state,
+    note: !isUnlinked || run.finished ? ''
+      : now - activityMs > STALLED_MS ? 'never attached: the Workflow probably failed to start'
+      : 'no transcript link: run `agentloop.py wf attach`',
     startedMs: started,
-    updatedMs: run.finished ? Date.parse(run.finished) || newest.mtimeMs : now,
+    // a stalled run, like a finished one, leaves the band BAND_AFTER_MS after its last sign of life
+    updatedMs: run.finished ? Date.parse(run.finished) || newest.mtimeMs : state === 'stalled' ? activityMs : now,
     tools,
     phases,
     tickets,

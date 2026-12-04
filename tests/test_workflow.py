@@ -45,6 +45,46 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
 
+    def run_raw(self, text):
+        """Start the workflow with `text` as a string argument; return the process."""
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+            f.write(text)
+        return subprocess.run([NODE, str(ROOT / "tests" / "workflow_harness.mjs"), f.name, "plain", "-", "--raw"],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_ticket_ids_as_arguments_say_how_to_start_it(self):
+        # `/agent-loop:sprint 947 948` once reached the workflow itself, with the ids as its args
+        out = self.run_raw("947 948")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn('got "947 948"', out.stderr)
+        self.assertIn("/agent-loop:sprint", out.stderr)
+        self.assertNotIn("JSON Parse error", out.stderr)
+
+    def test_broken_json_arguments_say_how_to_start_it(self):
+        out = self.run_raw(json.dumps(args(["1"])) + "}")  # a hand-copied payload with one brace too many
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("not valid JSON", out.stderr)
+        self.assertIn("wf start", out.stderr)
+
+    def test_json_string_arguments_still_work(self):
+        out = self.run_raw(json.dumps(args(["1"])))
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_script_from_wf_start_runs_without_args(self):
+        import agentloop
+        a = args(["1", "9"])
+        with tempfile.TemporaryDirectory() as d:
+            path = agentloop.write_workflow_script(Path(d), a)
+            self.assertTrue(path.read_text().startswith("export const meta = {"))  # the Workflow tool needs meta first
+            out = subprocess.run([NODE, str(ROOT / "tests" / "workflow_harness.mjs"), "-", "plain", str(path)],
+                                 capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(sorted(x["ref"] for x in json.loads(out.stdout)["result"]["ready"]), ["#1", "#9"])
+
+    def test_workflow_name_differs_from_the_sprint_skill(self):
+        # the same name made `/agent-loop:sprint` start the workflow instead of the skill
+        self.assertNotRegex((ROOT / "workflows" / "sprint.js").read_text(), r"name: 'sprint',")
+
     def test_full_run(self):
         out = self.run_workflow(args(["1", "2", "5", "6"]))
         r = out["result"]

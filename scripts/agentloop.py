@@ -1565,10 +1565,33 @@ def cmd_stack(a) -> None:
          "tickets": [{"ref": t.ref(x["id"]), **{k: x[k] for k in keep if k in x}} for x in s["tickets"]]} for s in stacks]}, indent=2))
 
 
+WORKFLOW = Path(__file__).resolve().parent.parent / "workflows" / "sprint.js"
+
+
+def write_workflow_script(run_dir: Path, wf_args: dict) -> Path:
+    """Write <run dir>/workflow.js: workflows/sprint.js with the arguments inlined after its meta block.
+
+    The Workflow tool then starts it by `scriptPath`, with no `args`: an agent that pastes a 100 KB
+    JSON object into a tool call drops or adds characters, and the run dies before its first agent.
+    args.json keeps the arguments for `wf build`.
+    """
+    src = WORKFLOW.read_text()
+    end = re.search(r"^export const meta = \{.*?^\}\n", src, re.S | re.M)
+    if not end:
+        raise SystemExit(f"{WORKFLOW} does not start with its meta block")
+    (run_dir / "args.json").write_text(json.dumps(wf_args, indent=2))
+    path = run_dir / "workflow.js"
+    path.write_text(src[:end.end()] + "\n// Written by `agentloop.py wf start`: this run's arguments.\n"
+                    + "const RUN_ARGS = " + json.dumps(wf_args) + "\n" + src[end.end():])
+    return path
+
+
 def cmd_wf(a) -> None:
     """The steps of a Claude Code Workflow run that need files or git; the workflow script has neither.
 
-    start     prepare the tickets and the run folder; print the workflow's arguments
+    start     prepare the tickets and the run folder; write <run dir>/workflow.js (the workflow with
+              its arguments inside) and print those arguments
+    build     carry a --plan run on into implementation: rewrite workflow.js with planOnly off
     checks    run the checks in a worktree; report the risky paths and the staged tree
     handoff   write a ticket's handoff note and plan file from <run dir>/<id>.handoff.json; commit it
     attach    record the Workflow's id and transcript folder, so the panel can show live progress
@@ -1625,17 +1648,28 @@ def cmd_wf(a) -> None:
             t["reviewFile"] = bool(review_file) and (Path(t["worktree"]) / review_file).is_file()
         prompts = {f.relative_to(runner.PROMPTS).with_suffix("").as_posix(): f.read_text()
                    for f in sorted(runner.PROMPTS.rglob("*.md"))}
-        print(json.dumps({
-            "run": run.id, "runDir": str(run_dir), "al": f"python3 {Path(__file__).resolve()}", "stamp": runner.now(),
+        wf_args = {
+            "run": run.id, "runDir": str(run_dir), "script": str(run_dir / "workflow.js"),
+            "al": f"python3 {Path(__file__).resolve()}", "stamp": runner.now(),
             "planOnly": a.plan, "project": project, "tickets": tickets, "prompts": prompts, "schemas": runner.SCHEMAS,
             "knowledge": [{k: it.get(k) for k in ("id", "title", "kind", "date", "summary")} |
                           {"files": [{"path": f["path"], "text": f.get("text")} for f in it["files"]]}
                           for it in knowledge.load(p.dir)],
-        }, indent=2))
+        }
+        write_workflow_script(run_dir, wf_args)
+        print(json.dumps(wf_args, indent=2))
         return
 
     run_dir = runs_dir(p) / a.target
     run = runner.Run.load(run_dir)
+    if a.action == "build":  # carry a --plan run on: the same script with planOnly off reuses the plans on resume
+        wf_args = json.loads((run_dir / "args.json").read_text())
+        wf_args["planOnly"] = False
+        write_workflow_script(run_dir, wf_args)
+        run.plan_only = False
+        run.update(planOnly=False, finished=None)
+        print(json.dumps({"run": run.id, "script": wf_args["script"], "workflow": (run.state().get("workflow") or {}).get("id", "")}))
+        return
     if a.action == "stack":
         print(json.dumps(stack_ticket(p, run, a.id, a.onto, [x for x in (a.needs or "").split(",") if x])))
         return
@@ -1845,8 +1879,8 @@ def main(argv: list[str] | None = None) -> None:
     x.add_argument("--force", action="store_true"); x.add_argument("--resume"); x.add_argument("--detach", action="store_true")
     x.add_argument("--build", action="store_true", help="with --resume: carry a --plan run on into implementation"); x.set_defaults(fn=cmd_run)
     x = sub.add_parser("wf", help="steps of a Claude Code Workflow run")
-    x.add_argument("action", choices=["start", "checks", "stack", "attach", "handoff", "finish"])
-    x.add_argument("target", nargs="?", help="checks: the worktree; handoff/finish: the run id")
+    x.add_argument("action", choices=["start", "build", "checks", "stack", "attach", "handoff", "finish"])
+    x.add_argument("target", nargs="?", help="checks: the worktree; build/handoff/finish: the run id")
     x.add_argument("ids", nargs="*"); x.add_argument("--plan", action="store_true"); x.add_argument("--force", action="store_true")
     x.add_argument("--id"); x.add_argument("--run"); x.add_argument("--round", type=int); x.add_argument("--base"); x.add_argument("--files")
     x.add_argument("--since", help="checks: the tree of the last review that ran; out-of-plan files are judged only when this fix touched them")
