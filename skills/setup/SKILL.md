@@ -151,5 +151,6 @@ Tell the user:
 - Write the sprint goal in `<state folder>/sprint.md`.
 - Add meeting transcripts, specifications and test files with the ingest skill.
 - Each new session in this repository starts with the brief.
-- For the first run, use the ticket skill with `--plan`. Then use the sprint skill. A run
-  continues in the background. The status skill shows its progress.
+- For the first run, try one ticket with `/agent-loop:sprint <id> --plan`, then the whole sprint
+  with `/agent-loop:sprint`. A run continues in the background: the agent-loop panel shows its
+  progress, and `/agent-loop:sprint status` reports on it.

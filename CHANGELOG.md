@@ -3,6 +3,107 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org/); before 1.0, a
 minor version can change configuration keys, and its entry says how to update.
 
+## Unreleased (0.11.0)
+
+One engine and four skills. Released together with the reworked panel.
+
+### Changed
+
+- **One engine everywhere.** Claude Code now runs the sprint with `agentloop.py run --detach`,
+  the same Python runner as Codex, Cursor and the terminal. The Claude Code Workflow engine
+  (`workflows/sprint.js`) and the `wf` command are gone. Follow a run in the agent-loop panel or
+  with `/agent-loop:sprint status`.
+- **Four skills: `setup`, `sprint`, `ship`, `ingest`.**
+  - `ticket` is `sprint` with one id. A ticket you name runs even when it is blocked.
+  - `status` is `/agent-loop:sprint status [run]`.
+  - `brief` is gone: the session hook gives the brief, and names the commands to refresh it and
+    to report on a run.
+
+### Added
+
+- A running run refreshes `heartbeat.json` in its run folder every few seconds, even during a
+  long agent call. `agentloop.py status` (text and `--json`) reports the run's `liveness`:
+  `running`, `quiet` (alive, nothing written for 10 minutes), `stopped` (no heartbeat and the
+  runner is gone; it says how to resume) or `finished`.
+- Each agent's log (`<ticket>.<label>.log`) is written while the agent runs, one line at a time,
+  instead of after it exits. Claude runs with `--output-format stream-json --verbose`, Codex with
+  `--json`, and Cursor with `--output-format stream-json`, so the log holds one JSON event per line.
+  A timed-out agent is killed together with anything it started, and its partial log stays.
+- Each agent's result file (`<ticket>.<label>.json`) records a `usage` object: tool, model,
+  duration, input, output and cache tokens, cost, context window and exit code. Only the fields
+  the tool reports are recorded. Codex and Cursor report no cost, and when a tool reports no
+  duration the measured wall time is used. The stages never see `usage`, so it never reaches
+  prompts, handoffs or round files.
+- A failed Codex run's error message now comes from its event stream, where Codex reports it.
+- **The panel is live and honest about a run's state.** It refreshes every second while a run
+  is alive and re-reads only what changed. It reads the heartbeat: a run shows `running`,
+  `quiet for N min` (alive, nothing written), `stopped` (with the resume command) or
+  `finished` (with the time and the ready / needs-you / deferred counts). The old guess,
+  "no progress for 15 min (stopped?)", is gone, so one long agent call no longer looks dead.
+- The panel draws a progress bar for the run and for each phase, and gives each ticket a strip
+  of its steps with their durations: plan, a wait and for whom, a re-plan, implement, each review
+  round with a dot per reviewer and verifier and what it found, each fix round, handoff. A plan
+  says how many files it touches. A running agent shows how
+  long it has run; a waiting ticket, whom it waits for and since when; a failed agent call no
+  longer shows as running.
+- **The panel shows what each agent is doing.** Under each ticket, one row per running agent: its
+  tool and model, how long it has run, its latest tool call (`Bash pytest -k runs`, `Edit
+  runs.ts`) and how full its context is, read from the tail of its streamed log. Claude, Codex and
+  Cursor streams are understood; an agent whose stream says nothing readable still shows its tool
+  and time. The run header totals the tokens and cost the finished agents reported, each step of
+  the strip shows its own, and a failed step says why (for example a handoff that failed twice).
+- **The panel is part of the plugin, and opens when a sprint starts.** Installing `agent-loop` in
+  Claude Code now brings the band and the pane; there is no separate `agent-loop-panel` plugin. When a
+  sprint starts (or a stopped or planned run is resumed) the pane opens by itself within a few seconds;
+  the run already going when a session starts does not open it. Codex and Cursor read their own
+  manifests and never load the panel.
+- **The panel works from the keyboard, and opens a ticket or an agent.** `/agent-loop-panel`
+  focuses the pane. `j`/`k` (or the arrows) move between tickets and their running agents, Enter
+  opens one, Esc or `h` goes back to the row it came from, `/` filters tickets by id or name, and
+  `?` lists the keys of the screen shown. A ticket shows its plan, every agent call (each opens),
+  each review round's findings by severity with refuted ones marked, each fix round, the change
+  against its base, its branch, worktree and commit (`b`, `w`, `c` copy them) and its handoff note.
+  An agent shows its tool, model, time, tokens, cost and exit code, a live feed of its tool calls
+  and messages, its answer and its prompt (`p` shows all of it). A narrow pane leaves out cost,
+  then tokens, then the context bar, then the model, before it cuts a name.
+- **`agentloop.py stop [run] [--ticket ID]`** stops the whole run, or one ticket's chain. The
+  runner ends those agent processes, marks the tickets stopped, and does not finish the run, so
+  `run --resume` continues it. Stopping one ticket lets the others finish.
+- **The panel acts only through the CLI, and confirms first.** `x` stops the run, `s` the focused
+  ticket, `r` resumes a stopped run, `g` builds a planned one, `t` retries a failed handoff, `m`
+  marks a ticket ready, and `f` shows findings that recur (including where to fix them). The
+  second press runs it. The panel never edits a run file.
+- **The band is one line when it has one row:** progress, the busiest ticket, how many need you,
+  and how long the run has gone. It turns warning when a ticket needs you, and keeps a line per
+  ticket when it is given more rows. One notification when a ticket newly needs you, and one when
+  the run finishes; a session that opens onto that state is not announced. A finished or stopped
+  run leaves the band after half an hour.
+- **Board, Runs and Ship.** `1`–`4` switch screens. The Board groups tickets into Ready, Blocked,
+  In a run, Needs you and Ready to ship; `v` or Enter selects, `g` starts a sprint on the
+  selection and `p` plans only. Runs lists past runs (outcome, duration, cost) and opens one.
+  Ship lists ready tickets with the commit message, risk and stack order, and asks Claude to ship
+  them (`ship #825`); shipped tickets show their pull request. The header and the one-line band
+  show the time left: the longest open ticket, from the median duration of each stage in recent
+  finished runs. With no history, no estimate.
+
+### Fixed
+
+- The runner gives a failed handoff agent a second try. After two failures the ticket needs you
+  and nothing is committed. Before, it gave up after one try and committed the ticket under its
+  name with no handoff note, so ship had nothing to read.
+- The panel shows the size of each ticket's change for every run, not only Workflow runs.
+- A ticket that waited for another no longer keeps its "waits for …" reason after it moves on.
+
+### How to update
+
+Nothing to change in `config.json`. Replace `/agent-loop:ticket <id>` with
+`/agent-loop:sprint <id>`, and `/agent-loop:status` with `/agent-loop:sprint status`. A Workflow
+run still in progress from 0.10 cannot be resumed; start the tickets again.
+
+In Claude Code, remove the separate panel plugin, or you will see the band and the pane twice:
+`/plugin uninstall agent-loop-panel@agent-loop`. Then update `agent-loop`; it brings the panel.
+If a project's `checks` run `claude plugin test panel`, change that to `claude plugin test .`.
+
 ## 0.10.2 (2026-12-04)
 
 ### Fixed

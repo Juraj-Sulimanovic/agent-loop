@@ -6,5 +6,7 @@
     "name": "Juraj Sulimanović"
   },
   "license": "MIT",
-  "repository": "https://github.com/Juraj-Sulimanovic/agent-loop"
+  "repository": "https://github.com/Juraj-Sulimanovic/agent-loop",
+  "types": "./panel/types/index.d.ts",
+  "hooks": "./panel/hooks/hooks.json"
 }

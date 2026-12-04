@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """agent-loop CLI: project brief, ticket selection, worktrees, handoffs and board moves.
 
-Everything the skills and the sprint workflow need from the outside world goes through here,
-so the workflow script itself never touches the filesystem or the network.
+The skills call it for everything: setup, the brief, the sprint loop (`run`, in `runner.py`),
+its status, and the pull request stacks the ship skill builds (`stack`, in `stacking.py`).
 
 A project's state lives in an agent-loop directory holding `config.json`, found from the
 current directory in this order:
@@ -29,20 +29,23 @@ Commands:
     show-config                     the resolved config plus root and dir (JSON)
     brief [--hook] [--json]         the project brief (--hook: SessionStart JSON, silent outside a project)
     tickets [ID ...] [--all]        ticket objects as JSON (default: the ready ones)
-    prepare ID [ID ...] [--force]   create or reuse each ticket's worktree and run setup
-                                    (--force: also for blocked tickets, on the configured base)
+    prepare ID [ID ...] [--force]   internal, for debugging: create or reuse each ticket's worktree
+                                    and run setup (--force: also for blocked tickets)
     run [ID ...] [--plan] [--force] [--detach] [--resume RUN [--build]]
                                     the loop over the ids (default: every ready ticket); --plan stops
                                     after planning (--resume RUN --build carries on with those plans);
                                     --detach runs it in the background
+    stop [RUN] [--ticket ID]        stop a run, or one ticket's chain. The runner ends those agents
+                                    and the run stays resumable (`run --resume`)
     status [RUN] [--json]           where a run is (default: the latest)
     findings [--runs N] [--json]    review findings that recur across recent runs, to fix at the source
     ingest PATH ... [--kind K] [--title T] [--date D] [--id ID]
                                     copy a file or folder into the project knowledge, with text versions
     knowledge [--json]              the knowledge index
     annotate ID [--summary S] [--use U] [--title T] [--kind K] [--date D] [--status new|distilled]
-    handoffs [--status S]           handoff notes as JSON
-    mark ID STATUS [--pr URL]       set a handoff's status (ready, needs-human, shipped)
+    handoffs [--status S]           internal, for debugging: handoff notes as JSON
+    mark ID STATUS [--pr URL]       set a handoff's status: ready (after the user fixed a ticket that
+                                    needed them, so ship takes it), needs-human, shipped
     stack plan|build [IDS] [--squash]  internal, for the ship skill: the PR stacks of the ready tickets
     move ID COLUMN_KEY              move a ticket to a configured column (ready, doing, review) or a named one
 """
@@ -58,6 +61,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -771,8 +775,8 @@ def handoffs(p: Project) -> list[dict]:
 
 
 def section(body: str, title: str) -> str:
-    m = re.search(rf"^## {re.escape(title)}\s*\n(.*?)(?=^## |\Z)", body, re.S | re.M)
-    return m.group(1).strip() if m else ""
+    import runner
+    return runner.section(body, title)
 
 
 # --- brief -------------------------------------------------------------------
@@ -1160,8 +1164,10 @@ def cmd_brief(a) -> None:
     except OSError:
         pass
     if a.hook:
-        intro = ("The agent-loop plugin generated this brief for the project this session runs in. "
-                 "It is current as of session start; the agent-loop brief skill refreshes it.\n\n")
+        al = f"python3 {Path(__file__).resolve()}"
+        intro = ("The agent-loop plugin generated this brief for the project this session runs in. It is current as of "
+                 f"session start: to refresh it, run `{al} brief`. When the user asks how a sprint run is going, run "
+                 f"`{al} status` (the latest run; add a run id for another, `--json` for all the data) and answer from it.\n\n")
         context = intro + trim_brief(text, a.max_chars)
         if "cursor_version" in event:
             print(json.dumps({"additional_context": context}))
@@ -1313,6 +1319,31 @@ def select_tickets(p: Project, s: Snapshot, wanted: list[str]) -> tuple[list[str
     return ids, waiting
 
 
+def new_run(p: Project, wanted: list[str], force: bool = False, plan_only: bool = False):
+    """Select and prepare the tickets, refresh the brief and create the run folder. Skipped tickets
+    go to stderr with the reason; nothing to run exits with the reason."""
+    import runner
+    s = snapshot(p)
+    if not s.board.cards:
+        raise SystemExit("\n".join(s.errors) or "The board has no tickets.")
+    ids, waiting = select_tickets(p, s, wanted)
+    if not ids:
+        raise SystemExit("No ready tickets.")
+    tickets, skipped = prepare(p, s, ids, force, waiting)
+    for x in skipped:
+        print(f"skipped {s.tracker.ref(x['id'])}: {x['error']}", file=sys.stderr)
+    if not tickets:
+        raise SystemExit("Nothing to run.")
+    (p.dir / "brief.md").write_text(brief(p, s))
+    run_dir = runs_dir(p) / time.strftime("%Y%m%d-%H%M%S")
+    run_dir.mkdir(parents=True)
+    run = runner.Run(run_dir, run_project(p), tickets, p.config["agents"], p.config["agentModels"],
+                     p.config["agentTimeoutMinutes"], p.config["agentArgs"], plan_only)
+    run.save()
+    run.update(skipped=[{"id": x["id"], "error": x["error"]} for x in skipped])
+    return run
+
+
 def cmd_run(a) -> None:
     """Start a run (prepare the tickets, then the loop), or resume one."""
     import runner
@@ -1326,24 +1357,7 @@ def cmd_run(a) -> None:
             run.plan_only = False
             run.update(planOnly=False, finished=None)
     else:
-        s = snapshot(p)
-        if not s.board.cards:
-            raise SystemExit("\n".join(s.errors) or "The board has no tickets.")
-        ids, waiting = select_tickets(p, s, a.ids)
-        if not ids:
-            raise SystemExit("No ready tickets.")
-        tickets, skipped = prepare(p, s, ids, a.force, waiting)
-        for x in skipped:
-            print(f"skipped {s.tracker.ref(x['id'])}: {x['error']}", file=sys.stderr)
-        if not tickets:
-            raise SystemExit("Nothing to run.")
-        (p.dir / "brief.md").write_text(brief(p, s))
-        run_dir = runs_dir(p) / time.strftime("%Y%m%d-%H%M%S")
-        run_dir.mkdir(parents=True)
-        run = runner.Run(run_dir, run_project(p), tickets, p.config["agents"], p.config["agentModels"],
-                         p.config["agentTimeoutMinutes"], p.config["agentArgs"], a.plan)
-        run.save()
-        run.update(skipped=[{"id": x["id"], "error": x["error"]} for x in skipped])
+        run = new_run(p, a.ids, a.force, a.plan)
     if a.detach:
         cmd = [sys.executable, str(Path(__file__).resolve()), "--config", str(p.dir / "config.json"), "run", "--resume", run.id]
         with open(run.dir / "detached.log", "a") as out:
@@ -1440,7 +1454,7 @@ def stack_ticket(p: Project, run, tid: str, onto: str, needs: list[str]) -> dict
     moved there is left alone. A conflict or a failing check answers
     `resolve`: the caller runs that agent, then calls this again, which carries on."""
     def fail(reason: str) -> dict:
-        return {"ok": False, "reason": reason, "base": "", "tree": "", "resolve": None}
+        return {"ok": False, "reason": reason, "base": "", "resolve": None}
 
     by = {t["id"]: t for t in run.tickets}
     state = run.state().get("tickets") or {}
@@ -1457,7 +1471,7 @@ def stack_ticket(p: Project, run, tid: str, onto: str, needs: list[str]) -> dict
     members = list(dict.fromkeys(n for n in [*needs, onto] if n in by))
     if t["base"] in {x["branch"] for x in run.tickets if x["id"] != tid} and all(contains("HEAD", by[m]["branch"]) for m in members):
         # An earlier call moved it there (a resumed run asks again): it may hold work by now, so it stays as it is.
-        return {"ok": True, "reason": "", "base": t["base"], "tree": git(wt, "write-tree", check=False).strip(), "resolve": None}
+        return {"ok": True, "reason": "", "base": t["base"], "resolve": None}
     if git(wt, "status", "--porcelain", "--untracked-files=no", check=False).strip():
         return fail(f"{t['ref']} has changes in its worktree ({wt}); commit or discard them, then run it again")
     ahead = git(wt, "rev-list", "--count", f"{t['base']}..HEAD", check=False).strip()
@@ -1489,7 +1503,7 @@ def stack_ticket(p: Project, run, tid: str, onto: str, needs: list[str]) -> dict
     t["base"] = target
     run.tickets = [t if x["id"] == tid else x for x in run.tickets]
     run.update(prepared=run.tickets, ticket=(tid, {"stage": f"stacked on {top['ref']}"}))
-    return {"ok": True, "reason": "", "base": target, "tree": git(wt, "write-tree", check=False).strip(), "resolve": None}
+    return {"ok": True, "reason": "", "base": target, "resolve": None}
 
 
 def cmd_stack(a) -> None:
@@ -1580,159 +1594,63 @@ def cmd_stack(a) -> None:
          "tickets": [{"ref": t.ref(x["id"]), **{k: x[k] for k in keep if k in x}} for x in s["tickets"]]} for s in stacks]}, indent=2))
 
 
-WORKFLOW = Path(__file__).resolve().parent.parent / "workflows" / "sprint.js"
+def _write_stop(run_dir: Path, tickets: list[str] | None) -> None:
+    """The request the runner's watcher reads. A whole-run stop replaces a ticket stop; a second
+    ticket is added. The file is replaced atomically, and the watcher renames it away as it reads."""
+    path = run_dir / "stop.json"
+    prev = None
+    if path.is_file():
+        try:
+            prev = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            prev = None
+    if tickets is None or (isinstance(prev, dict) and prev.get("tickets") is None and prev):
+        req: dict = {"tickets": None}
+    else:
+        have = prev.get("tickets") if isinstance(prev, dict) else None
+        req = {"tickets": sorted({*(str(t) for t in (have or [])), *tickets})}
+    tmp = path.with_name("stop.json.tmp")
+    tmp.write_text(json.dumps(req))
+    tmp.replace(path)
 
 
-def write_workflow_script(run_dir: Path, wf_args: dict) -> Path:
-    """Write <run dir>/workflow.js: workflows/sprint.js with the arguments inlined after its meta block.
-
-    The Workflow tool then starts it by `scriptPath`, with no `args`: an agent that pastes a 100 KB
-    JSON object into a tool call drops or adds characters, and the run dies before its first agent.
-    args.json keeps the arguments for `wf build`.
-    """
-    src = WORKFLOW.read_text()
-    end = re.search(r"^export const meta = \{.*?^\}\n", src, re.S | re.M)
-    if not end:
-        raise SystemExit(f"{WORKFLOW} does not start with its meta block")
-    (run_dir / "args.json").write_text(json.dumps(wf_args, indent=2))
-    path = run_dir / "workflow.js"
-    path.write_text(src[:end.end()] + "\n// Written by `agentloop.py wf start`: this run's arguments.\n"
-                    + "const RUN_ARGS = " + json.dumps(wf_args) + "\n" + src[end.end():])
-    return path
-
-
-def cmd_wf(a) -> None:
-    """The steps of a Claude Code Workflow run that need files or git; the workflow script has neither.
-
-    start     prepare the tickets and the run folder; write <run dir>/workflow.js (the workflow with
-              its arguments inside) and print those arguments
-    build     carry a --plan run on into implementation: rewrite workflow.js with planOnly off
-    checks    run the checks in a worktree; report the risky paths and the staged tree
-    handoff   write a ticket's handoff note and plan file from <run dir>/<id>.handoff.json; commit it
-    attach    record the Workflow's id and transcript folder, so the panel can show live progress
-    finish    record the workflow's summary (<run dir>/summary.json) in run.json
-    """
+def cmd_stop(a) -> None:
+    """Stop a run, or one ticket's chain, by asking the runner. It ends those agent processes,
+    marks the tickets stopped, and leaves the run resumable. It does not edit a run whose runner
+    is already gone: that run is already stopped."""
     import runner
-    if a.action == "checks":
-        wt = Path(a.target).resolve()
-        p = find_project(wt)
-        if not p:
-            raise SystemExit(f"No agent-loop project for {wt}")
-        changed = git(wt, "diff", "--cached", "--name-only", a.base or p.config["base"], check=False).splitlines()
-        planned = [f for f in (a.files or "").split(",") if f]
-        outside = runner.out_of_plan(changed, planned, p.config["review"].get("scopeIgnore", runner.DEFAULT_SCOPE_IGNORE))
-        if a.since:  # a re-review judges only the out-of-plan files this fix touched
-            since = set(git(wt, "diff", "--cached", "--name-only", a.since, check=False).splitlines())
-            scope = [f for f in outside if f in since]
-        else:
-            scope = outside
-        result = {"checks": runner.run_checks(str(wt), p.config["checks"]),
-                  "sensitive": runner.sensitive_matches(planned + changed, p.config["sensitivePaths"]),
-                  "tree": git(wt, "write-tree", check=False).strip(), "outOfPlan": outside, "scopeFiles": scope}
-        if a.run and a.id:
-            run_dir = runs_dir(p) / a.run
-            (run_dir / f"{a.id}.checks{a.round or ''}.json").write_text(json.dumps(result, indent=2))
-            runner.Run.load(run_dir).update(ticket=(a.id, {"stage": f"review{a.round or ''}",
-                                                            "risk": "high" if result["sensitive"] else "normal",
-                                                            "sensitive": result["sensitive"]}))
-        print(json.dumps(result))
-        return
-
     p = require_project(a.config)
-    if a.action == "start":
-        s = snapshot(p)
-        if not s.board.cards:
-            raise SystemExit("\n".join(s.errors) or "The board has no tickets.")
-        ids, waiting = select_tickets(p, s, ([a.target] if a.target else []) + a.ids)
-        if not ids:
-            raise SystemExit("No ready tickets.")
-        tickets, skipped = prepare(p, s, ids, a.force, waiting)
-        for x in skipped:
-            print(f"skipped {s.tracker.ref(x['id'])}: {x['error']}", file=sys.stderr)
-        if not tickets:
-            raise SystemExit("Nothing to run.")
-        (p.dir / "brief.md").write_text(brief(p, s))
-        run_dir = runs_dir(p) / time.strftime("%Y%m%d-%H%M%S")
-        run_dir.mkdir(parents=True)
-        project = run_project(p)
-        run = runner.Run(run_dir, project, tickets, {"default": "workflow"}, plan_only=a.plan)
-        run.save()
-        run.update(skipped=[{"id": x["id"], "error": x["error"]} for x in skipped], started=runner.now(), engine="workflow")
-        review_file = (p.config.get("review") or {}).get("file") or ""
-        for t in tickets:
-            t["reviewFile"] = bool(review_file) and (Path(t["worktree"]) / review_file).is_file()
-        prompts = {f.relative_to(runner.PROMPTS).with_suffix("").as_posix(): f.read_text()
-                   for f in sorted(runner.PROMPTS.rglob("*.md"))}
-        wf_args = {
-            "run": run.id, "runDir": str(run_dir), "script": str(run_dir / "workflow.js"),
-            "al": f"python3 {Path(__file__).resolve()}", "stamp": runner.now(),
-            "planOnly": a.plan, "project": project, "tickets": tickets, "prompts": prompts, "schemas": runner.SCHEMAS,
-            "knowledge": [{k: it.get(k) for k in ("id", "title", "kind", "date", "summary")} |
-                          {"files": [{"path": f["path"], "text": f.get("text")} for f in it["files"]]}
-                          for it in knowledge.load(p.dir)],
-        }
-        write_workflow_script(run_dir, wf_args)
-        print(json.dumps(wf_args, indent=2))
-        return
-
-    run_dir = runs_dir(p) / a.target
-    run = runner.Run.load(run_dir)
-    if a.action == "build":  # carry a --plan run on: the same script with planOnly off reuses the plans on resume
-        wf_args = json.loads((run_dir / "args.json").read_text())
-        wf_args["planOnly"] = False
-        write_workflow_script(run_dir, wf_args)
-        run.plan_only = False
-        run.update(planOnly=False, finished=None)
-        print(json.dumps({"run": run.id, "script": wf_args["script"], "workflow": (run.state().get("workflow") or {}).get("id", "")}))
-        return
-    if a.action == "stack":
-        print(json.dumps(stack_ticket(p, run, a.id, a.onto, [x for x in (a.needs or "").split(",") if x])))
-        return
-    if a.action == "attach":
-        if not a.transcripts or not Path(a.transcripts).is_dir():
-            raise SystemExit(f"No transcript folder at {a.transcripts}")
-        run.update(workflow={"id": a.wf or "", "transcripts": str(Path(a.transcripts).resolve())})
-        print(f"run {run.id} attached to workflow {a.wf or '?'}")
-    elif a.action == "handoff":
-        data = json.loads((run_dir / f"{a.id}.handoff.json").read_text())
-        t = next(x for x in run.tickets if x["id"] == a.id)
-        res = {"status": data.get("status", "needs-human"), "why": data.get("why", ""), "preExisting": data.get("preExisting") or []}
-        if res["status"] == "ready" and p.config["commitAtHandoff"]:
-            commit, error = runner.commit_ticket(t["worktree"], (data.get("commitMessage") or "").strip() or t["name"], t["base"])
-            if error:
-                res.update(status="needs-human", why=f"the handoff commit failed: {error}")
-            data["commit"] = commit
-        path = runner.write_handoff_file(p.dir, run.id, t, res, data, data.get("sensitive") or [], data.get("outOfPlan") or [])
-        if (data.get("plan") or "").strip():  # the workflow has no files: the plan reaches plans/<id>.md here
-            (p.dir / "plans").mkdir(exist_ok=True)
-            (p.dir / "plans" / f"{a.id}.md").write_text(data["plan"].strip() + "\n")
-        (run_dir / f"{a.id}.review.json").write_text(json.dumps(
-            {"findings": data.get("findings") or [], "preExisting": res["preExisting"]}, indent=2))
-        run.update(ticket=(a.id, {"stage": "done", "status": res["status"], "why": res["why"], "rounds": data.get("rounds", 0),
-                                  "risk": "high" if data.get("sensitive") else "normal", "commit": data.get("commit") or ""}))
-        print(json.dumps({"path": str(path), "status": res["status"], "commit": data.get("commit") or ""}))
-    elif a.action == "finish":
-        summary = json.loads((run_dir / "summary.json").read_text())
-        # run.json has the truth: a handoff commit can fail after the workflow counted the ticket
-        # ready, and a handoff that never ran leaves no note and no commit.
-        state = run.state().get("tickets") or {}
-        for r in list(summary.get("ready", [])):
-            now_ = state.get(r["id"]) or {}
-            if now_.get("status") != "ready" or (p.config["commitAtHandoff"] and not now_.get("commit")):
-                why = now_.get("why") if now_.get("status") in ("needs-human", "deferred") else ""
-                summary["ready"].remove(r)
-                summary.setdefault("needsHuman", []).append({"id": r["id"], "ref": r.get("ref"), "name": r.get("name"),
-                                                            "question": why or "the handoff step did not finish; run the ticket again"})
-        for d in summary.get("deferred", []):
-            run.update(ticket=(d["id"], {"stage": "done", "status": "deferred", "why": d.get("reason", "")}))
-        for n in summary.get("needsHuman", []):
-            if (run.state().get("tickets") or {}).get(n["id"], {}).get("stage") != "done":
-                run.update(ticket=(n["id"], {"stage": "done", "status": "needs-human", "why": n.get("question", "")}))
-        if summary.get("stoppedAfter") == "plan":
-            for plan in summary.get("plans", []):
-                run.update(ticket=(plan["id"], {"stage": "planned", "status": "planned"}))
-        run.update(summary=summary, finished=runner.now())
-        print(f"run {run.id} recorded")
+    d = runs_dir(p)
+    runs = [x.name for x in sorted((x for x in d.iterdir() if (x / "run.json").is_file()) if d.is_dir() else [],
+                                   key=lambda x: (x / "run.json").stat().st_mtime)]
+    if not runs:
+        raise SystemExit("No runs yet.")
+    run_id = a.run or runs[-1]
+    path = d / run_id / "run.json"
+    if not path.is_file():
+        raise SystemExit(f"No run {run_id}; runs: {', '.join(runs[-5:])}")
+    state = json.loads(path.read_text())
+    live = runner.liveness(path.parent, state)
+    if live == "finished":
+        raise SystemExit(f"Run {run_id} has finished.")
+    if live == "stopped" or not runner.pid_alive(state.get("pid")):
+        raise SystemExit(f"Run {run_id} is already stopped. Resume with `agentloop.py run --resume {run_id} --detach`.")
+    tickets = None
+    if a.ticket:
+        tid = tracker_for(p).norm_id(a.ticket)
+        known = state.get("tickets") or {}
+        if tid not in known:
+            raise SystemExit(f"Ticket {a.ticket} is not in run {run_id}.")
+        st = known[tid]
+        if st.get("stage") in ("done", "stopped", "planned") and st.get("status") in ("ready", "needs-human", "deferred", "stopped", "planned"):
+            raise SystemExit(f"{st.get('ref', tid)} has already finished ({st.get('status') or st.get('stage')}).")
+        tickets = [tid]
+    _write_stop(path.parent, tickets)
+    try:
+        os.kill(int(state["pid"]), signal.SIGUSR1)  # wakes the watcher; the file is what it acts on
+    except OSError as e:
+        raise SystemExit(f"Could not signal the runner ({state.get('pid')}): {e}") from e
+    print(json.dumps({"run": run_id, "stopping": "all" if tickets is None else tickets[0]}))
 
 
 def cmd_status(a) -> None:
@@ -1748,6 +1666,9 @@ def cmd_status(a) -> None:
     if not path.is_file():
         raise SystemExit(f"No run {run_id}; runs: {', '.join(runs[-5:])}")
     state = json.loads(path.read_text())
+    state["liveness"] = runner.liveness(d / run_id, state)
+    if state["liveness"] == "quiet":
+        state["quietMinutes"] = int((time.time() - (runner.last_change(d / run_id) or time.time())) // 60)
     if a.json:
         state.pop("prepared", None)
         print(json.dumps(state, indent=2))
@@ -1893,15 +1814,8 @@ def main(argv: list[str] | None = None) -> None:
     x = sub.add_parser("run"); x.add_argument("ids", nargs="*"); x.add_argument("--plan", action="store_true")
     x.add_argument("--force", action="store_true"); x.add_argument("--resume"); x.add_argument("--detach", action="store_true")
     x.add_argument("--build", action="store_true", help="with --resume: carry a --plan run on into implementation"); x.set_defaults(fn=cmd_run)
-    x = sub.add_parser("wf", help="steps of a Claude Code Workflow run")
-    x.add_argument("action", choices=["start", "build", "checks", "stack", "attach", "handoff", "finish"])
-    x.add_argument("target", nargs="?", help="checks: the worktree; build/handoff/finish: the run id")
-    x.add_argument("ids", nargs="*"); x.add_argument("--plan", action="store_true"); x.add_argument("--force", action="store_true")
-    x.add_argument("--id"); x.add_argument("--run"); x.add_argument("--round", type=int); x.add_argument("--base"); x.add_argument("--files")
-    x.add_argument("--since", help="checks: the tree of the last review that ran; out-of-plan files are judged only when this fix touched them")
-    x.add_argument("--onto", help="stack: the finished ticket to build on"); x.add_argument("--needs", help="stack: other finished tickets the new base must contain")
-    x.add_argument("--wf", help="attach: the Workflow run id"); x.add_argument("--transcripts", help="attach: the Workflow transcript folder")
-    x.set_defaults(fn=cmd_wf)
+    x = sub.add_parser("stop", help="stop a run, or one ticket's chain; the run stays resumable")
+    x.add_argument("run", nargs="?"); x.add_argument("--ticket", help="stop this ticket only"); x.set_defaults(fn=cmd_stop)
     x = sub.add_parser("stack", help="internal, for the ship skill: build the PR stacks of the ready tickets")
     x.add_argument("action", choices=["plan", "build", "verify"])
     x.add_argument("ids", nargs="*", help="the tickets; for verify, the `built` file of stack build")

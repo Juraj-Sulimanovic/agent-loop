@@ -51,7 +51,7 @@ No board or credentials needed. In Claude Code:
 
 Then, in a session in any GitHub repository: run `/agent-loop:setup` and pick **File (no board
 yet)**, ask the session to add two small tickets to `tickets.json` in the agent-loop folder, and
-run `/agent-loop:sprint`. `/agent-loop:status` shows the result; nothing is pushed.
+run `/agent-loop:sprint`. `/agent-loop:sprint status` shows the result; nothing is pushed.
 
 ## Quick start
 
@@ -59,9 +59,9 @@ run `/agent-loop:sprint`. `/agent-loop:status` shows the result; nothing is push
 2. Open a session in your repository.
 3. Use the `setup` skill. Give it the URL of your board.
 4. Write the sprint goal in `sprint.md`.
-5. Use the `ticket` skill with `--plan` on one ticket. Read the plan.
+5. Use the `sprint` skill with one ticket id and `--plan`. Read the plan.
 6. Use the `sprint` skill to run all ready tickets.
-7. Use the `status` skill to see the result.
+7. Use `sprint status` to see the result.
 8. Use the `ship` skill to open the pull requests.
 
 ## Install
@@ -71,25 +71,22 @@ run `/agent-loop:sprint`. `/agent-loop:status` shows the result; nothing is push
 ```
 /plugin marketplace add Juraj-Sulimanovic/agent-loop
 /plugin install agent-loop@agent-loop
-/plugin install agent-loop-panel@agent-loop      # optional, see below
 ```
 
-In Claude Code, the `sprint` and `ticket` skills run the loop as a Claude Code Workflow. Claude
-Code shows its own progress view (`/workflows`): the phases, each agent with its model, tokens
-and time, the arrow keys to look inside, and the keys to stop or pause.
-
-The workflow also writes a line to that view at each stage boundary, for example
-`#12: checks 1 passing`, `#12: review · 1 blocking, 2 minor`, `#12: ready to ship`.
-
-The optional `agent-loop-panel` adds a band above the prompt with what each ticket does now. For a
-Workflow run it reads the transcripts that Claude Code keeps for each agent, so it costs no tokens:
-the running agents, the last tool call (for example `Edit runs.py · 20s ago`) and the size of the
-change so far. It shows runs of the Python runner too. `/agent-loop-panel` opens its full pane.
+The sprint runs in the background (see [Runs](#runs)). In Claude Code the plugin shows it live: a
+one-line band above the prompt (progress, the busiest ticket, how many need you, elapsed time; a
+line per ticket when there is room), and a pane beside the chat that opens by itself when a sprint
+starts. Watching only reads the run's files, so it costs no tokens. `/agent-loop-panel` opens the
+pane again. The pane works from the keyboard: `j`/`k` move, Enter opens a ticket (plan, findings,
+fixes, change, handoff note) or an agent (live activity, answer, prompt, tokens and cost), `1`–`4`
+switch Board, Runs, Run and Ship, Esc goes back, `/` filters and `?` lists the keys. Stop, resume,
+build, retry handoff and mark ready confirm with a second press and run through the CLI. Ship asks
+Claude (`ship #825`).
 
 ### Also runs on Codex and Cursor (experimental)
 
-Claude Code is the tested path. The same skills run on Codex and Cursor through the Python runner,
-without the Workflow view or stacking in the same run.
+Claude Code is the tested path. The same skills and the same runner work on Codex and Cursor; the
+panel is Claude Code only.
 
 #### Codex
 
@@ -159,17 +156,18 @@ plans, the handoff notes and the runs.
 | Skill | Use it to |
 |---|---|
 | `setup [url]` | Configure the repository. |
-| `brief` | Refresh the brief during a session. |
-| `sprint [ids] [--plan]` | Run the loop on all ready tickets, or on the tickets you name. |
-| `ticket <id> [--plan]` | Run the loop on one ticket, also when it is blocked. |
-| `status [run]` | See which tickets are ready, which need you, and which waited. |
+| `sprint [ids] [--plan]` | Run the loop on all ready tickets, or on the tickets you name (a ticket you name runs even when it is blocked). |
+| `sprint status [run]` | See which tickets are ready, which need you, and which waited. |
 | `ingest <path>` | Add transcripts, documents or test files to the project knowledge. |
 | `ship [ids]` | Put the ready tickets into PR stacks, then push and open the pull requests after your approval. |
 
 In Claude Code, the skills are `/agent-loop:<skill>`. Codex and Cursor find them by name.
 
-`--plan` stops after the planning step. To continue with the same plans, run
-`agentloop.py run --resume <run> --build`.
+`--plan` stops after the planning step. `sprint status` shows the plans and asks whether to
+continue with them (`agentloop.py run --resume <run> --build`).
+
+Each session starts with the brief, from a session hook. To refresh it during a session, ask for
+it: the brief names the command.
 
 The skills use `scripts/agentloop.py`. You can also use it directly. For the commands, run
 `python3 scripts/agentloop.py --help`.
@@ -196,12 +194,11 @@ ticket for a later run and tells you why.
 ## Waiting tickets and stacked branches
 
 With `commitAtHandoff` on (the default), a ticket that cannot start yet waits in the same run
-instead of stopping. This works the same in a Claude Code Workflow run and in `agentloop.py run`
-(Codex, Cursor, a terminal):
+instead of stopping:
 
 - it overlaps a running ticket's files, or its tracker says another ticket of this run blocks it;
 - when that ticket is ready, a Python step has committed it on its branch (locally, not pushed);
-- a stack step (`wf stack` in a Workflow run) moves the waiting ticket onto that commit, a planner
+- a stack step moves the waiting ticket onto that commit, a planner
   plans it on the new code, and it starts. If it now overlaps another running ticket, it waits
   again and stacks on that one.
 
@@ -369,19 +366,16 @@ To decrease the cost, decrease `review.lenses`, set `review.verify` to `false`, 
 
 ## Runs
 
-There are two engines for the same loop. They use the same prompts, review and handoff notes:
-
-- **Claude Code:** a Workflow (`workflows/sprint.js`). `agentloop.py wf start` prepares the
-  tickets and writes `runs/<run id>/workflow.js`, the workflow with the run's arguments inside,
-  which the skill starts by path. Steps that need files or git go to
-  `agentloop.py wf checks` and `wf handoff`.
-- **Codex, Cursor, a terminal:** `agentloop.py run`. It runs each stage with the tool that the
-  configuration names. With `--detach`, it runs in the background.
+One engine runs every sprint, from every tool: `agentloop.py run` (`scripts/runner.py`). It runs
+each stage headless with the tool that the configuration names (`claude`, `codex` or
+`cursor-agent`). The `sprint` skill starts it with `--detach`, so it runs in the background while
+you keep working. Follow it in the panel (Claude Code) or with `sprint status`.
 
 Each run has a folder in `runs/<run id>/` in the state folder. It contains `run.json` (the stage
 of each ticket and the summary), `log.txt`, the prompt and result of each agent call, and the
-findings of each review round. If a run stops, run `agentloop.py run --resume <run id>`. It
-continues with the results that it has already.
+findings of each review round. `agentloop.py stop [run]` stops the run, and `--ticket <id>`
+stops one ticket; the run stays resumable. `agentloop.py run --resume <run id>` continues with
+the results that it has already.
 
 ## Troubleshooting
 

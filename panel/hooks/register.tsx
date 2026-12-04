@@ -1,389 +1,282 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, UiPressArgument } from 'claude-code'
 
-import type { PhaseCount, Snapshot, TicketRow } from '../types'
+import type { Factory, Nav, NavItem, Place, Snapshot } from '../types'
 
-// A live view of the newest agent-loop run in this project. It only reads files:
-// - the Python runner writes <state>/runs/<id>/run.json, one <ticket>.<label>.prompt.md
-//   per agent call it starts, <ticket>.<label>.json when that call finishes, and log.txt;
-// - a Claude Code Workflow run has run.json too, and `wf attach` records the folder where
-//   Claude Code keeps each agent's transcript (agent-<id>.jsonl, and agent-<id>.meta.json
-//   with its label and phase). The last tool call in a transcript says what the agent is
-//   doing now, at no token cost.
+import { actionById, type ActionCtx } from './actions'
+import { back, boardKey, EMPTY, escaped, focused, kindOf, moved, opened, rows, screen, shipKey, top } from './nav'
+import { forget, load, loadDetail, loadFactory } from './reader'
+import { band, pane } from './views'
+import type { Act } from './views'
+
+// A live view of the newest agent-loop run in this project. reader.ts turns the run folder into a
+// snapshot, and the opened ticket or agent into its detail; nav.ts says what the keys do; views.tsx
+// draws it. This module keeps that state, refreshes it, and hooks the band, the pane and its keys.
 
 const PANE = 'agent-loop'
-const POLL_MS = 5000
-const STALLED_MS = 15 * 60 * 1000 // no write for this long, and not finished: probably stopped
-const BAND_AFTER_MS = 30 * 60 * 1000 // the band shows a finished run this long, then makes way
-const PHASES = ['Plan', 'Build', 'Review', 'Handoff'] as const
+const TICK_MS = 1000 // a live run refreshes every second: only what changed is read again
+const IDLE_MS = 5000 // a finished or stopped run, or none, every five
+const BAND_AFTER_MS = 30 * 60 * 1000 // the band shows a finished or stopped run this long, then makes way
 
-// Change the tag when Snapshot changes shape: it declines what an earlier version stored.
-const snapshot = atom({ plugin: 'agent-loop-panel', key: 'snapshot' } as const, null, { shape: 'snapshot-3' })
+// Change a tag when its value changes shape: it declines what an earlier version stored.
+const snapshot = atom({ plugin: 'agent-loop', key: 'snapshot' } as const, null, { shape: 'snapshot-7' })
+const nav = atom({ plugin: 'agent-loop', key: 'nav' } as const, EMPTY, { shape: 'nav-2' })
+const detail = atom({ plugin: 'agent-loop', key: 'detail' } as const, null, { shape: 'detail-1' })
+const factory = atom({ plugin: 'agent-loop', key: 'factory' } as const, null, { shape: 'factory-1' })
+const findingsText = atom({ plugin: 'agent-loop', key: 'findings' } as const, '', { shape: 'findings-1' })
 
-let stateDir: string | null | undefined // undefined: not looked up yet; null: no agent-loop project here
+let lastLoad = 0
+let inFlight: Promise<void> | null = null // a slow refresh (git in many worktrees) must not overlap the next
+let factoryAt = 0
+const FACTORY_MS = 10_000 // the board, past runs and ship list: slow, and not on the run's one-second tick
+let noted: { runId: string; needs: Set<string>; finished: boolean } | null = null // what the last refresh already told the person
 
-type Run = {
-  id?: string
-  started?: string
-  created?: string
-  finished?: string | null
-  agents?: Record<string, string | null>
-  prepared?: { id: string; ref?: string; worktree?: string }[]
-  engine?: string
-  workflow?: { id?: string; transcripts?: string }
-  tickets?: Record<string, { ref?: string; name?: string; stage?: string; status?: string; rounds?: number; risk?: string; why?: string }>
+// The detail of what is open, read again: on each refresh while it shows, and when it opens.
+async function refreshDetail($: EngineInterface) {
+  const item = top(await read($, nav))
+  const s = await read($, snapshot)
+  const next = item && s ? await loadDetail($, item, s) : null
+  const before = await read($, detail)
+  if (JSON.stringify(before) !== JSON.stringify(next)) await update($, detail, () => next)
 }
 
-type Agent = { label: string; phase: string; ref: string; mtimeMs: number; isDone: boolean; action: string }
-const metas = new Map<string, { label: string; phase: string }>() // agent file name -> label and phase; they never change
-const agents = new Map<string, Agent>() // agent file name -> what its transcript said at mtimeMs
-
-const base = (path: string) => path.split('/').pop() ?? path
-
-function describe(tool: string, input: Record<string, unknown>): string {
-  const text = (v: unknown) => (typeof v === 'string' ? v : '')
-  if (text(input.file_path)) return `${tool} ${base(text(input.file_path))}`
-  if (tool === 'Bash') {
-    const cmd = text(input.command).replace(/^cd \S+ && /, '').split('\n')[0] ?? ''
-    return `$ ${cmd.length > 48 ? cmd.slice(0, 47) + '…' : cmd}`
-  }
-  if (text(input.pattern)) return `${tool} ${text(input.pattern)}`
-  return tool
-}
-
-// The last tool call among a transcript's last assistant entries, or done once the agent
-// returned its result. A line too long for the process output comes back cut: then the
-// tool's name and target are read with a pattern instead.
-function lastAction(text: string): { isDone: boolean; action: string } {
-  const lines = text.split('\n').filter(Boolean)
-  for (let i = lines.length - 1; i >= 0; i--) {
-    let entry: { type?: string; message?: { content?: { type?: string; name?: string; input?: Record<string, unknown> }[] } }
-    try {
-      entry = JSON.parse(lines[i] ?? '')
-    } catch {
-      const names = [...(lines[i] ?? '').matchAll(/"type":"tool_use","id":"[^"]*","name":"(\w+)"/g)]
-      const name = names[names.length - 1]?.[1]
-      if (!name) continue
-      if (name === 'StructuredOutput') return { isDone: true, action: 'done' }
-      const path = /"file_path":"([^"]+)"/.exec(lines[i] ?? '')?.[1]
-      return { isDone: false, action: path ? `${name} ${base(path)}` : name }
-    }
-    if (entry.type !== 'assistant') continue
-    const uses = (entry.message?.content ?? []).filter(c => c.type === 'tool_use')
-    const use = uses[uses.length - 1]
-    if (!use?.name) continue
-    if (use.name === 'StructuredOutput') return { isDone: true, action: 'done' }
-    return { isDone: false, action: describe(use.name, use.input ?? {}) }
-  }
-  return { isDone: false, action: 'starting' }
-}
-
-async function workflowAgents($: EngineInterface, dir: string): Promise<Agent[]> {
-  const out: Agent[] = []
-  for (const entry of await $.fs.list(dir).catch(() => [])) {
-    const name = /^(agent-[^.]+)\.jsonl$/.exec(entry.name)?.[1]
-    if (!name) continue
-    let meta = metas.get(name)
-    if (!meta) {
-      try {
-        const m = JSON.parse(await $.fs.read(`${dir}/${name}.meta.json`))
-        meta = { label: String(m.description ?? ''), phase: String(m.workflowPhase ?? '') }
-        metas.set(name, meta)
-      } catch {
-        continue // written a moment after the transcript; the next poll has it
-      }
-    }
-    const known = agents.get(name)
-    if (known && (known.isDone || known.mtimeMs === entry.mtimeMs)) {
-      out.push(known)
-      continue
-    }
-    // The last assistant entries, not the file's last bytes: tool results and request records
-    // after them can be 100 KB each, and $.fs.read refuses files over 4 MiB.
-    const last = await $.process.run(['sh', '-c', 'grep -F "$1" "$2" | tail -n 3', 'sh', '"type":"assistant"', `${dir}/${entry.name}`])
-    const ref = /:([^·\s]+)/.exec(meta.label)?.[1] ?? ''
-    const agent = { ...meta, ref, mtimeMs: entry.mtimeMs, ...lastAction(last.exitCode === 0 ? last.stdout : '') }
-    agents.set(name, agent)
-    out.push(agent)
-  }
-  return out
-}
-
-// How big the ticket's change is so far, staged or not, and the files it added.
-async function diffSize($: EngineInterface, worktree: string): Promise<string> {
-  const stat = await $.process.run(['git', '-C', worktree, 'diff', 'HEAD', '--shortstat'])
-  const added = await $.process.run(['git', '-C', worktree, 'ls-files', '--others', '--exclude-standard'])
-  const m = /(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?/.exec(stat.stdout)
-  const fresh = added.exitCode === 0 ? added.stdout.split('\n').filter(Boolean).length : 0
-  const parts = m ? [`${m[1]} file${m[1] === '1' ? '' : 's'} +${m[2] ?? 0} −${m[3] ?? 0}`] : []
-  if (fresh) parts.push(`${fresh} new`)
-  return parts.join(', ')
-}
-
-const PHASE_OF = { Plan: 'Plan', Build: 'Build', Review: 'Review', Handoff: 'Handoff' } as const
-
-const parent = (dir: string) => dir.replace(/\/[^/]+\/?$/, '') || '/'
-
-async function findStateDir($: EngineInterface): Promise<string | null> {
-  const root: string = await $.session.root()
-  for (let dir = root; ; dir = parent(dir)) {
-    if (await $.fs.exists(`${dir}/.agent-loop/config.json`)) return `${dir}/.agent-loop`
-    if (dir === '/' || dir === parent(dir)) break
-  }
-  const git = await $.process.run(['git', '-C', root, 'rev-parse', '--path-format=absolute', '--git-common-dir'])
-  const common = git.exitCode === 0 ? git.stdout.trim() : ''
-  if (common && (await $.fs.exists(`${common}/agent-loop/config.json`))) return `${common}/agent-loop`
-  return null
-}
-
-function phaseOf(stage: string): TicketRow['phase'] {
-  if (stage === 'done' || stage === 'planned') return 'Done'
-  if (stage === 'queued' || stage === 'plan') return 'Plan'
-  if (stage === 'implement' || stage.startsWith('fix')) return 'Build'
-  if (stage === 'handoff') return 'Handoff'
-  return 'Review' // review*, verify*, checks
-}
-
-async function load($: EngineInterface): Promise<Snapshot | null> {
-  if (stateDir === undefined) stateDir = await findStateDir($)
-  if (!stateDir) return null
-  const runsDir = `${stateDir}/runs`
-  if (!(await $.fs.exists(runsDir))) return null
-
-  // The newest run: the run.json written last.
-  let newest: { name: string; mtimeMs: number } | undefined
-  for (const entry of await $.fs.list(runsDir)) {
-    if (entry.kind !== 'dir') continue
-    const stat = await $.fs.stat(`${runsDir}/${entry.name}/run.json`).catch(() => undefined)
-    if (stat && (!newest || stat.mtimeMs > newest.mtimeMs)) newest = { name: entry.name, mtimeMs: stat.mtimeMs }
-  }
-  if (!newest) return null
-  const dir = `${runsDir}/${newest.name}`
-  let run: Run
-  try {
-    run = JSON.parse(await $.fs.read(`${dir}/run.json`))
-  } catch {
-    return null // caught mid-write on an old runner; the next poll reads it
-  }
-
-  // Agent calls started but not finished: a prompt without its result.
-  const files = new Set((await $.fs.list(dir)).map(e => e.name))
-  const running = new Map<string, string[]>()
-  for (const name of files) {
-    const [, ticket, label] = /^([^.]+)\.(.+)\.prompt\.md$/.exec(name) ?? []
-    if (ticket && label && !files.has(`${ticket}.${label}.json`)) running.set(ticket, [...(running.get(ticket) ?? []), label])
-  }
-
-  const order = (run.prepared ?? []).map(t => t.id)
-  const ids = [...order, ...Object.keys(run.tickets ?? {}).filter(id => !order.includes(id))]
-  const tickets: TicketRow[] = ids.map(id => {
-    const t = run.tickets?.[id] ?? {}
-    const stage = t.stage ?? 'queued'
-    return {
-      id,
-      ref: t.ref ?? `#${id}`,
-      name: t.name ?? '',
-      phase: phaseOf(stage),
-      stage,
-      status: t.status ?? '',
-      rounds: t.rounds ?? 0,
-      risk: t.risk === 'high' ? 'high' : 'normal',
-      why: t.why ?? '',
-      running: (running.get(id) ?? []).sort(),
-      action: '',
-      diff: '',
-    }
-  })
-
-  // A Workflow run: what its agents are doing, from their transcripts.
-  let activityMs = newest.mtimeMs
-  const isUnlinked = run.engine === 'workflow' && !run.workflow?.transcripts
-  if (run.engine === 'workflow' && run.workflow?.transcripts) {
-    const all = await workflowAgents($, run.workflow.transcripts)
-    activityMs = Math.max(activityMs, ...all.map(a => a.mtimeMs))
-    const now = await $.clock.now()
-    for (const t of tickets) {
-      const mine = all.filter(a => a.ref === t.ref).sort((a, b) => a.mtimeMs - b.mtimeMs)
-      const busy = mine.filter(a => !a.isDone)
-      const latest = busy[busy.length - 1]
-      if (t.phase !== 'Done' && mine.length) {
-        const phase = (latest ?? mine[mine.length - 1])?.phase as keyof typeof PHASE_OF
-        t.phase = PHASE_OF[phase] ?? t.phase
-        t.stage = (latest ?? mine[mine.length - 1])?.label.split(':')[0] ?? t.stage
-      }
-      t.running = busy.map(a => a.label.split(':')[0] ?? a.label)
-      if (latest) t.action = `${latest.action} · ${minutes(now - latest.mtimeMs)} ago`
-      const worktree = run.prepared?.find(p => p.id === t.id)?.worktree
-      if (worktree && t.phase !== 'Done' && t.phase !== 'Plan') t.diff = await diffSize($, worktree)
-    }
-  }
-
-  // A ticket is in the batch once its implementer started; the later phases count only those.
-  const built = tickets.filter(t => files.has(`${t.id}.implement.prompt.md`) || (t.phase !== 'Plan' && t.status !== 'deferred'))
-  const past = (t: TicketRow, phase: (typeof PHASES)[number]) =>
-    t.phase === 'Done' || PHASES.indexOf(t.phase as (typeof PHASES)[number]) > PHASES.indexOf(phase)
-  const phases: PhaseCount[] = PHASES.map(name => {
-    const pool = name === 'Plan' ? tickets : built
-    return { name, done: pool.filter(t => past(t, name)).length, total: pool.length }
-  })
-
-  const log = (await $.fs.read(`${dir}/log.txt`).catch(() => ''))
-    .split('\n')
-    .filter(Boolean)
-    .slice(-4)
-    .map(line => line.replace(/^\d{4}-\d\d-\d\dT/, ''))
-  const tools = Object.entries(run.agents ?? {})
-    .filter(([, tool]) => tool)
-    .map(([stage, tool]) => `${stage}=${tool}`)
-    .join(' ')
-  const now = await $.clock.now()
-  const started = Date.parse(run.started ?? run.created ?? '') || newest.mtimeMs
-
-  const state = run.finished ? 'finished' : now - activityMs > STALLED_MS ? 'stalled' : 'running'
-  return {
-    runId: run.id ?? newest.name,
-    // An unlinked run that stays quiet this long never started: its Workflow failed before `wf attach`.
-    state,
-    note: !isUnlinked || run.finished ? ''
-      : now - activityMs > STALLED_MS ? 'never attached: the Workflow probably failed to start'
-      : 'no transcript link: run `agentloop.py wf attach`',
-    startedMs: started,
-    // a stalled run, like a finished one, leaves the band BAND_AFTER_MS after its last sign of life
-    updatedMs: run.finished ? Date.parse(run.finished) || newest.mtimeMs : state === 'stalled' ? activityMs : now,
-    tools,
-    phases,
-    tickets,
-    log,
-  }
-}
-
-const minutes = (ms: number) => {
-  const s = Math.max(0, Math.round(ms / 1000))
-  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
-}
-
-async function tick($: EngineInterface) {
-  const next = await load($)
+async function refresh($: EngineInterface, force: boolean) {
   const before = await read($, snapshot)
+  const now = await $.clock.now()
+  const isLive = before?.liveness === 'running' || before?.liveness === 'quiet'
+  if (!force && !isLive && now - lastLoad < IDLE_MS) return
+  lastLoad = now
+  const n = await read($, nav)
+  const next = await load($, n.viewRun)
   if (JSON.stringify(before) !== JSON.stringify(next)) await update($, snapshot, () => next)
+  await openOnStart($, next)
+  await refreshDetail($)
+  await refreshFactory($)
+  await notify($, before, next)
 }
 
-// --- drawing, shared by the band and the pane ---------------------------------
+// The board, the past runs and what is ready to ship. Only while one of those screens shows, and
+// not on every tick: the CLI and the run folders are read at most every ten seconds.
+async function refreshFactory($: EngineInterface, force = false) {
+  const n = await read($, nav)
+  if (n.place === 'run') return
+  const now = await $.clock.now()
+  if (!force && now - factoryAt < FACTORY_MS) return
+  factoryAt = now
+  const next = await loadFactory($, await read($, snapshot))
+  if (next) await update($, factory, () => next)
+}
 
-const icon = (t: TicketRow) =>
-  t.status === 'ready' || t.status === 'planned' ? '✔' : t.status === 'needs-human' ? '✖' : t.status === 'deferred' ? '↷' : '●'
-const tone = (t: TicketRow) =>
-  t.status === 'ready' || t.status === 'planned' ? 'success' : t.status === 'needs-human' ? 'error' : t.status === 'deferred' ? 'warning' : 'suggestion'
-const detail = (t: TicketRow) =>
-  (t.phase === 'Done' ? t.why || t.status : t.running.length ? t.running.join(', ') : t.stage) +
-  (t.phase !== 'Done' && t.action ? ` · ${t.action}` : '') +
-  (t.diff ? ` · ${t.diff}` : '') +
-  (t.rounds ? ` · ${t.rounds} fix round${t.rounds > 1 ? 's' : ''}` : '')
-const stateLabel = { running: 'running', finished: 'finished', stalled: 'no progress for 15 min (stopped?)' } as const
-const stateColor = { running: 'suggestion', finished: 'success', stalled: 'warning' } as const
+// One notification when a ticket newly needs the person, and one when the run finishes. The first
+// look at a run says nothing: opening a session must not announce what was already true.
+async function notify($: EngineInterface, before: Snapshot | null, next: Snapshot | null) {
+  if (!next) return
+  const needs = new Set(next.tickets.filter(t => t.status === 'needs-human').map(t => t.id))
+  const finished = next.liveness === 'finished'
+  const prev = noted
+  noted = { runId: next.runId, needs, finished }
+  if (!before || !prev || prev.runId !== next.runId) return
+  const fresh = [...needs].filter(id => !prev.needs.has(id))
+  if (fresh.length) {
+    const names = fresh.map(id => next.tickets.find(t => t.id === id)?.ref ?? `#${id}`)
+    await $.ui.notify(`${names.join(', ')} ${fresh.length === 1 ? 'needs' : 'need'} you`)
+  }
+  if (finished && !prev.finished) await $.ui.notify(`Run ${next.runId} finished`)
+}
 
-async function elapsed($: EngineInterface, s: Snapshot) {
-  return minutes((s.state === 'running' ? await $.clock.now() : s.updatedMs) - s.startedMs)
+// The run seen at the last refresh; undefined until the session's first look.
+let seen: { runId: string; isLive: boolean } | null | undefined
+
+// A sprint started (a new run, or a stopped or planned one resumed) opens the pane by itself. The
+// run already there when the session starts does not: /agent-loop-panel opens that one.
+async function openOnStart($: EngineInterface, s: Snapshot | null) {
+  const isLive = s !== null && (s.liveness === 'running' || s.liveness === 'quiet')
+  const isStart = seen !== undefined && s !== null && isLive && (seen === null || seen.runId !== s.runId || !seen.isLive)
+  seen = s ? { runId: s.runId, isLive } : null
+  if (isStart) await $.ui.open({ id: PANE, title: 'agent-loop', closeOnEscape: true })
+}
+
+async function tick($: EngineInterface, force = false) {
+  if (inFlight) {
+    if (!force) return
+    await inFlight
+  }
+  inFlight = refresh($, force).finally(() => {
+    inFlight = null
+  })
+  return inFlight
+}
+
+// Moves the pane's focus ring onto a row; the state remembers it either way, for the pointer and
+// for the way back.
+async function focusRow($: EngineInterface, key: string | undefined) {
+  if (!key) return
+  await update($, nav, n => focused(n, key))
+  // The ▸ pointer follows the state either way; the ring moves where the surface can move it.
+  await $.ui.focus({ requestId: PANE, key }).catch(() => undefined)
+}
+
+async function setNav($: EngineInterface, change: (n: Nav) => Nav) {
+  const before = await read($, nav)
+  const after = change(before)
+  await update($, nav, () => after)
+  if (screen(before) !== screen(after)) {
+    await refreshDetail($)
+    await focusRow($, after.focus[screen(after)]) // back where the person was on that screen
+  }
+}
+
+async function move($: EngineInterface, delta: number) {
+  const n = await read($, nav)
+  const s = await read($, snapshot)
+  if (!s) return
+  await focusRow($, moved(n, rows(s, n, await read($, detail), await read($, factory)), delta))
+}
+
+async function ctxOf($: EngineInterface): Promise<ActionCtx | null> {
+  const s = await read($, snapshot)
+  if (!s) return null
+  const n = await read($, nav)
+  return { place: n.place, nav: n, s, detail: await read($, detail), factory: await read($, factory) }
+}
+
+// The first press of an action asks; the second runs it. Findings and a failed command skip the
+// second press. A command is the CLI; shipping is a prompt handed to Claude. The panel never
+// writes a run file itself.
+async function perform($: EngineInterface, id: string) {
+  const action = actionById(id)
+  const ctx = await ctxOf($)
+  if (!action || !ctx || !action.applies(ctx)) return
+  if (action.confirm && ctx.nav.pending !== id) {
+    await setNav($, n => ({ ...n, pending: id, notice: action.confirm!(ctx) }))
+    return
+  }
+  await setNav($, n => ({ ...n, pending: null, notice: '' }))
+  const command = action.command(ctx)
+  if ('prompt' in command) {
+    await $.prompt.submit({ text: command.prompt })
+    await setNav($, n => ({ ...n, notice: action.done(ctx, ''), selected: [] }))
+    return
+  }
+  const cwd = await $.session.root()
+  const result = await $.process.run(['python3', `${$.plugin.root}/scripts/agentloop.py`, ...command.argv], { cwd }).catch((e: unknown) => ({
+    exitCode: 1,
+    stdout: '',
+    stderr: e instanceof Error ? e.message : String(e),
+  }))
+  if (id === 'findings') {
+    await update($, findingsText, () => result.stdout.trim() || 'No finding recurred across recent runs.')
+    await setNav($, n => ({ ...n, findings: true, notice: '' }))
+    return
+  }
+  const notice = result.exitCode === 0 ? action.done(ctx, result.stdout) : (result.stderr || result.stdout || 'the command failed').trim()
+  await setNav($, n => ({ ...n, notice }))
+  if (result.exitCode === 0) await tick($, true)
+}
+
+function actions($: EngineInterface): Act {
+  return {
+    open: (item: NavItem, from: string) => setNav($, n => opened(n, item, from)),
+    move: delta => move($, delta),
+    back: () => setNav($, back),
+    help: () => setNav($, n => ({ ...n, help: !n.help })),
+    filter: () => setNav($, n => ({ ...n, filtering: true, help: false })),
+    setFilter: (value, done) => setNav($, n => ({ ...n, filter: value.trim(), filtering: !done })),
+    expand: () => setNav($, n => ({ ...n, expanded: !n.expanded })),
+    run: id => perform($, id),
+    place: async (place: Place) => {
+      await setNav($, n => ({ ...n, place, viewRun: place === 'run' ? null : n.viewRun, pending: null, notice: '', selected: [], stack: place === 'run' ? n.stack : [] }))
+      if (place === 'run') await tick($, true)
+      else await refreshFactory($, true)
+    },
+    select: async (id?: string) => {
+      await setNav($, n => {
+        const key = id ? (n.place === 'ship' ? shipKey(id) : boardKey(id)) : n.focus[screen(n)]
+        const tid = id ?? (key && (key.startsWith('b:') || key.startsWith('s:')) ? key.slice(2) : '')
+        if (!tid || !key) return n
+        const selected = n.selected.includes(tid) ? n.selected.filter(x => x !== tid) : [...n.selected, tid]
+        return focused({ ...n, selected, pending: null }, key)
+      })
+    },
+    openRun: async (id: string) => {
+      await setNav($, n => ({ ...n, place: 'run', viewRun: id, stack: [], pending: null, notice: '' }))
+      await tick($, true)
+    },
+    copy: async (text: string, e: UiPressArgument) => {
+      const r = await $.ui.copy({ text, surface: e.surface })
+      await $.ui.toast(r.isCopied ? `Copied ${text}` : `Could not copy: ${r.reason}`)
+    },
+  }
 }
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'agent-loop-panel', description: 'Show the live progress of the agent-loop run' })
-    stateDir = undefined
-    await tick($)
-    $.clock.every(POLL_MS, () => void tick($))
+    forget()
+    seen = undefined // the run already there is not a start
+    noted = null
+    factoryAt = 0
+    await tick($, true)
+    $.clock.every(TICK_MS, () => void tick($))
     return next(e)
   })
 
   on('command.run', { command: 'agent-loop-panel' }, async $ => {
-    stateDir = undefined // the session may have moved into a project since it started
-    await tick($)
-    const opened = await $.ui.open({ id: PANE, title: 'agent-loop', closeOnEscape: true })
+    forget() // the session may have moved into a project since it started
+    await tick($, true)
+    const opened = await $.ui.open({ id: PANE, title: 'agent-loop', focus: true, closeOnEscape: true })
     if (!(await read($, snapshot))) return { text: 'No agent-loop run in this project yet. The pane updates when one starts.' }
-    return { text: opened.isPlaced ? 'agent-loop pane opened.' : 'agent-loop pane is waiting for a wider terminal.' }
+    return { text: opened.isPlaced ? 'agent-loop pane opened. ? lists the keys.' : 'agent-loop pane is waiting for a wider terminal.' }
+  })
+
+  // Escape undoes one layer (help, filter, screen) before it closes the pane; the arrows move
+  // between rows where there are rows. A key hook has 50 ms: it decides from one read, answers at
+  // once, and does the work after. Other keys never reach these hooks: hotkeys, Tab, scrolling.
+  on('ui.key', { component: 'Pane', requestId: PANE, key: 'escape' }, async ($, e, next) => {
+    const after = escaped(await read($, nav))
+    if (!after) return next(e)
+    void setNav($, () => after)
+    return {}
+  })
+  for (const key of ['up', 'down'] as const) {
+    on('ui.key', { component: 'Pane', requestId: PANE, key }, async ($, e, next) => {
+      const n = await read($, nav)
+      if (kindOf(n) === 'agent' || n.filtering) return next(e) // there the arrows scroll, or edit the field
+      void move($, key === 'down' ? 1 : -1)
+      return {}
+    })
+  }
+
+  // The ring moved onto a row (Tab, a click, a press): remember it for the pointer and the way back.
+  on('ui.focus', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    if (e.element && /^(t:|a:|b:|r:|s:)/.test(e.element)) {
+      const key = e.element
+      await update($, nav, n => (n.focus[screen(n)] === key ? n : focused(n, key)))
+    }
+    return next(e)
   })
 
   // The band above the prompt: compact, at the bottom in every layout.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const s = await read($, snapshot)
     const now = await $.clock.now()
-    const isRecent = s !== null && (s.state !== 'finished' || now - s.updatedMs < BAND_AFTER_MS)
+    const isLive = s !== null && (s.liveness === 'running' || s.liveness === 'quiet')
+    const isRecent = s !== null && (isLive || now - (s.finishedMs ?? s.lastChangeMs) < BAND_AFTER_MS)
     if (!s || !isRecent || e.props.hasSurvey) return next(e)
-
-    const { Box, Text } = $.ui.resolve(e)
-    const rows = Math.max(1, e.props.maxRows - 1) // one for the header
-    const shown = s.tickets.length > rows ? s.tickets.slice(0, rows - 1) : s.tickets
-    const phases = s.phases.map(p => `${p.name} ${p.done}/${p.total}`).join('  ')
-
-    return (
-      <Box flexDirection="column">
-        <Text wrap="truncate-end">
-          <Text bold>agent-loop</Text>
-          <Text color={stateColor[s.state]}> {stateLabel[s.state]}</Text>
-          {s.note && <Text color="warning"> · {s.note}</Text>}
-          <Text dimColor> · {await elapsed($, s)} · {phases} · /agent-loop-panel for more</Text>
-        </Text>
-        {shown.map(t => (
-          <Text wrap="truncate-end">
-            <Text color={tone(t)}>{icon(t)} </Text>
-            <Text bold>{t.ref}</Text>
-            <Text> {t.name} </Text>
-            <Text dimColor>· {detail(t)}</Text>
-            {t.risk === 'high' && <Text color="warning"> · high risk</Text>}
-          </Text>
-        ))}
-        {shown.length < s.tickets.length && <Text dimColor>+{s.tickets.length - shown.length} more</Text>}
-      </Box>
-    )
+    return band($.ui.resolve(e), s, e.props.maxRows)
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text } = $.ui.resolve(e)
+    const el = $.ui.resolve(e)
     const s = await read($, snapshot)
-    if (!s) return <Text dimColor>No agent-loop run in this project yet.</Text>
-    const took = await elapsed($, s)
-
-    return (
-      <Box flexDirection="column">
-        <Text>
-          <Text bold>run {s.runId}</Text>
-          <Text color={stateColor[s.state]}> · {stateLabel[s.state]}</Text>
-          {s.note && <Text color="warning"> · {s.note}</Text>}
-          <Text dimColor> · {took}{s.tools ? ` · ${s.tools}` : ''}</Text>
-        </Text>
-        <Box flexDirection="row" marginTop={1}>
-          <Box flexDirection="column" width={18} borderStyle="round" borderDimColor paddingX={1}>
-            <Text bold>Phases</Text>
-            {s.phases.map(p => {
-              const isDone = p.total > 0 && p.done === p.total
-              const isNow = !isDone && s.tickets.some(t => t.phase === p.name)
-              return (
-                <Text color={isDone ? 'success' : isNow ? 'suggestion' : undefined} dimColor={!isDone && !isNow}>
-                  {isDone ? '✔' : isNow ? '›' : ' '} {p.name.padEnd(8)}
-                  {p.done}/{p.total}
-                </Text>
-              )
-            })}
-          </Box>
-          <Box flexDirection="column" flexGrow={1} borderStyle="round" borderDimColor paddingX={1}>
-            <Text bold>Tickets · {s.tickets.length}</Text>
-            {s.tickets.map(t => (
-              <Text wrap="truncate-end">
-                <Text color={tone(t)}>{icon(t)} </Text>
-                <Text bold>{t.ref}</Text>
-                <Text> {t.name} </Text>
-                <Text dimColor>· {detail(t)}</Text>
-                {t.risk === 'high' && <Text color="warning"> · high risk</Text>}
-              </Text>
-            ))}
-          </Box>
-        </Box>
-        {s.log.map(line => (
-          <Text dimColor wrap="truncate-end">
-            {line}
-          </Text>
-        ))}
-      </Box>
-    )
+    if (!s) return <el.Text dimColor>No agent-loop run in this project yet.</el.Text>
+    return pane(el, s, {
+      nav: await read($, nav),
+      detail: await read($, detail),
+      cols: e.props.bodyColumns,
+      act: actions($),
+      factory: await read($, factory),
+      findings: await read($, findingsText),
+    })
   })
 }

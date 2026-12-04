@@ -1,7 +1,7 @@
 """The sprint loop: plan every ticket, batch the ones that do not overlap, then implement ->
 independent review -> fix (bounded rounds) -> handoff per ticket, in parallel. When the project
 commits at handoff, a ticket that overlaps a running one, or that waits for one, starts when that
-one is ready, on top of its commit (the same as workflows/sprint.js).
+one is ready, on top of its commit.
 
 Each agent call goes through an adapter (`adapters.run_agent` by default), which runs Claude
 Code, Codex or Cursor headless in the ticket's worktree and returns the stage's JSON. Every
@@ -15,6 +15,7 @@ import fnmatch
 import json
 import os
 import re
+import signal
 import subprocess
 import tempfile
 import threading
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import adapters  # noqa: E402
 import knowledge  # noqa: E402
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -37,6 +39,9 @@ MODES = {"plan": "read", "implement": "write", "review": "check", "fix": "write"
 Adapter = Callable[..., dict]
 Stacker = Callable[[str, str, list], dict]  # agentloop.stack_ticket for one run: (ticket, onto, needs)
 RESOLVE_ROUNDS = 6
+HEARTBEAT_SECONDS = 5   # how often a live run refreshes heartbeat.json
+STALE_BEATS = 3         # a heartbeat older than this many intervals is stale
+QUIET_SECONDS = 600     # a live run with no run.json or log change for this long is quiet
 
 
 def render(template: str, /, **values) -> str:
@@ -128,7 +133,7 @@ def finding_text(f: dict) -> str:
 def blocking(review: dict) -> bool:
     """Confirmed blocker or major findings the change introduced, or a failing check."""
     return (any(f["severity"] != "minor" for f in review["findings"])
-            or bool(review["unmetCriteria"]) or any(not c["ok"] for c in review["checks"]))
+            or any(not c["ok"] for c in review["checks"]))
 
 
 def class_key(f: dict) -> tuple[str, str]:
@@ -159,6 +164,12 @@ def scope_files_note(files: list[str]) -> str:
         "For each one, report a `major` finding with class `scope` and that file, unless the ticket clearly needs the "
         "change there (say why in the finding). Do not report them otherwise.",
     ])
+
+
+def section(body: str, title: str) -> str:
+    """The text under a `## title` heading of a handoff note or plan."""
+    m = re.search(rf"^## {re.escape(title)}\s*\n(.*?)(?=^## |\Z)", body, re.S | re.M)
+    return m.group(1).strip() if m else ""
 
 
 def git_out(worktree: str, *args: str) -> str:
@@ -268,6 +279,7 @@ class Run:
     agent_args: dict = field(default_factory=dict)
     plan_only: bool = False
     lock: threading.RLock = field(default_factory=threading.RLock)
+    heartbeat_seconds: float = field(default_factory=lambda: HEARTBEAT_SECONDS)  # read at build time, so tests can patch it
 
     @property
     def id(self) -> str:
@@ -313,6 +325,146 @@ class Run:
                    s.get("timeoutMinutes", 30), s.get("agentArgs", {}), s.get("planOnly", False))
 
 
+class Heartbeat:
+    """While the loop runs, a background thread rewrites `heartbeat.json` in the run folder every
+    `interval` seconds, whatever the agents are doing. It is its own file, so it never races the
+    run.json updates. Leaving the block stops the thread."""
+
+    FILE = "heartbeat.json"
+
+    def __init__(self, run_dir: Path, interval: float):
+        self.path, self.interval = Path(run_dir) / self.FILE, interval
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._beat, name="agent-loop-heartbeat", daemon=True)
+
+    def write(self) -> None:
+        tmp = self.path.with_name(self.FILE + ".tmp")
+        try:
+            tmp.write_text(json.dumps({"pid": os.getpid(), "at": now(), "time": time.time()}))
+            tmp.replace(self.path)
+        except OSError:
+            pass  # a missed beat must not stop the run
+
+    def _beat(self) -> None:
+        while True:
+            self.write()
+            if self.stop.wait(self.interval):
+                return
+
+    def __enter__(self) -> "Heartbeat":
+        self.write()  # the first beat is there before any agent starts
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop.set()
+        self.thread.join()
+
+
+class TicketStopped(Exception):
+    """This ticket's chain was stopped. Not a failure: a resume runs the unfinished stage again."""
+
+
+class _StoppedPlan:
+    """A plan that did not finish because the ticket was stopped. Not a failed plan."""
+
+
+STOPPED = _StoppedPlan()
+
+
+# Set by SIGUSR1. The stop watcher also polls stop.json, so a missed signal only costs one poll.
+_STOP_WAKE = threading.Event()
+
+
+def _on_stop_signal(signum, frame) -> None:
+    _STOP_WAKE.set()
+
+
+def arm_stop_signal():
+    """Catch SIGUSR1 on the main thread. The default would kill the process, and `stop` sends it
+    to wake the watcher. Returns the previous handler, or None when it cannot be armed (not the
+    main thread)."""
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    return signal.signal(signal.SIGUSR1, _on_stop_signal)
+
+
+class StopWatch:
+    """While the loop runs, watch `stop.json`. The CLI writes it and signals the runner; this ends
+    the named agents. The file is renamed away as it is read, so a resume does not stop again and
+    a second request can land beside the one being handled."""
+
+    FILE = "stop.json"
+    POLL = 0.1
+
+    def __init__(self, loop: "Loop"):
+        self.loop = loop
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._run, name="agent-loop-stop", daemon=True)
+
+    def _run(self) -> None:
+        while not self.done.is_set():
+            try:
+                self.loop.consume_stop()
+            except Exception:  # noqa: BLE001 - a bad request must not kill the run
+                pass
+            _STOP_WAKE.wait(self.POLL)  # a signal wakes it; otherwise it polls
+            _STOP_WAKE.clear()
+
+    def __enter__(self) -> "StopWatch":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.done.set()
+        _STOP_WAKE.set()  # don't wait out the poll to leave
+        self.thread.join(timeout=1)
+
+
+def pid_alive(pid) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # it exists, under another user
+    except (OSError, ValueError, OverflowError):
+        return False
+    return True
+
+
+def mtime(path: Path) -> float | None:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def last_change(run_dir: Path) -> float | None:
+    """When run.json or a log of the run last changed (the heartbeat does not count)."""
+    times = [mtime(p) for p in [run_dir / "run.json", run_dir / "log.txt", *run_dir.glob("*.log")]]
+    return max((t for t in times if t is not None), default=None)
+
+
+def liveness(run_dir: Path, state: dict, now_ts: float | None = None, interval: float | None = None) -> str:
+    """`finished`, `stopped` (stale heartbeat and the runner's pid is gone), `quiet` (alive, but no
+    run.json or log change for QUIET_SECONDS) or `running`. The panel uses the same rules."""
+    if state.get("finished"):
+        return "finished"
+    run_dir = Path(run_dir)
+    t = time.time() if now_ts is None else now_ts
+    beat = mtime(run_dir / Heartbeat.FILE)
+    stale = beat is None or t - beat > STALE_BEATS * (HEARTBEAT_SECONDS if interval is None else interval)
+    if stale and not pid_alive(state.get("pid")):
+        return "stopped"
+    changed = last_change(run_dir)
+    if changed is not None and t - changed >= QUIET_SECONDS:
+        return "quiet"
+    return "running"
+
+
 class Loop:
     def __init__(self, run: Run, adapter: Adapter, checker: Callable[[str, list[str]], list[dict]] = run_checks,
                  stack: Stacker | None = None):
@@ -330,15 +482,94 @@ class Loop:
         self.max_fix = max(0, min(int(self.p.get("maxFixRounds", 2)), 4))
         self.commits = bool(self.p.get("commitAtHandoff"))
         self.stacking = self.commits and stack is not None  # without a commit nothing can build on a finished ticket
+        self._stop_lock = threading.Lock()
+        self._stop_run = False
+        self._stop_ids: set[str] = set()
+
+    # --- stop: the CLI writes stop.json; the watcher ends the agents -----------------
+
+    WHY_RUN = "the run was stopped"
+    WHY_TICKET = "stopped"
+    _DONE = {"ready", "needs-human", "deferred", "stopped", "planned"}
+
+    def run_halted(self) -> bool:
+        with self._stop_lock:
+            return self._stop_run
+
+    def halted(self, tid: str) -> bool:
+        with self._stop_lock:
+            return self._stop_run or str(tid) in self._stop_ids
+
+    def stop_why(self, tid: str) -> str:
+        with self._stop_lock:
+            return self.WHY_RUN if self._stop_run else self.WHY_TICKET
+
+    def consume_stop(self) -> None:
+        """Take stop.json if it is there. Renaming it aside lets the next request land as a new file."""
+        path = self.run.dir / StopWatch.FILE
+        if not path.is_file():
+            return
+        held = path.with_name(f"stop.{time.time_ns()}.json")
+        try:
+            path.replace(held)
+        except OSError:
+            return
+        try:
+            req = json.loads(held.read_text())
+        except (OSError, json.JSONDecodeError):
+            req = {}
+        finally:
+            held.unlink(missing_ok=True)
+        tickets = req.get("tickets") if isinstance(req, dict) else None
+        self.request_stop(None if not tickets else [str(t) for t in tickets])
+
+    def request_stop(self, tickets: list[str] | None) -> None:
+        with self._stop_lock:
+            if not tickets:
+                self._stop_run = True
+                scope = None
+            else:
+                self._stop_ids.update(tickets)
+                scope = None if self._stop_run else set(self._stop_ids)
+        what = "" if scope is None else " for " + ", ".join(sorted(scope))
+        self.run.log(f"stop requested{what}")
+        adapters.live.kill(scope)
+
+    def mark_stopped(self, t: dict, why: str | None = None) -> bool:
+        """Mark a ticket stopped, unless it already finished. A resume runs its unfinished stage again."""
+        st = self.ticket_state(t)
+        if st.get("stage") in ("done", "stopped", "planned") and st.get("status") in self._DONE:
+            return False
+        why = why or self.stop_why(t["id"])
+        self.run.update(ticket=(t["id"], {"stage": "stopped", "status": "stopped", "why": why}))
+        self.run.log(f"{t['ref']} stopped: {why}")
+        return True
+
+    def abort(self) -> dict:
+        """The whole run was stopped: mark whatever is still open and leave, without a finish time,
+        so the run stays resumable."""
+        for t in self.run.tickets:
+            self.mark_stopped(t, self.WHY_RUN)
+        self.run.log(f"run {self.run.id} stopped")
+        stopped = []
+        for t in self.run.tickets:
+            st = self.ticket_state(t)
+            if st.get("status") == "stopped":
+                stopped.append({"id": t["id"], "ref": t["ref"], "reason": st.get("why") or ""})
+        return {"stopped": True, "tickets": stopped}
 
     # --- one agent call, cached -------------------------------------------------
 
     def call(self, t: dict, label: str, stage: str, prompt: str, schema: str) -> dict | None:
         cached = self.run.dir / f"{t['id']}.{label}.json"
         if cached.is_file():
-            return json.loads(cached.read_text())
+            data = json.loads(cached.read_text())
+            data.pop("usage", None)
+            return data
+        if self.halted(t["id"]):
+            raise TicketStopped()
         tool = self.run.tool(stage)
-        self.run.update(ticket=(t["id"], {"stage": label}))
+        self.run.update(ticket=(t["id"], {"stage": label, "why": ""}))  # a wait reason ends when the ticket moves on
         self.run.log(f"{t['ref']} {label} ({tool})")
         mode = MODES[stage]
         (self.run.dir / f"{t['id']}.{label}.prompt.md").write_text(prompt)  # what the agent was asked, for anyone debugging a run
@@ -349,14 +580,19 @@ class Loop:
                 model=self.run.models.get(tool), extra_args=self.run.agent_args.get(tool),
                 timeout=self.run.timeout_minutes * 60, log_path=self.run.dir / f"{t['id']}.{label}.log",
             )
+        except adapters.AgentStopped:
+            raise TicketStopped()
+        except TicketStopped:
+            raise
         except Exception as e:  # noqa: BLE001 - one failed agent must not stop the other tickets
             self.run.log(f"{t['ref']} {label} failed: {e}")
             return None
+        usage = result.pop("usage", None)  # saved on the result file for the panel; the stages never see it
         if before is not None and fingerprint(t["worktree"]) != before:
             self.run.log(f"{t['ref']} {label}: the reviewer changed files in the worktree")
             result.setdefault("findings", []).append({"severity": "major", "file": None, "line": None, "fix": None,
                                                       "issue": "The reviewer edited the worktree; re-check its changes."})
-        cached.write_text(json.dumps(result, indent=2))
+        cached.write_text(json.dumps({**result, "usage": usage} if usage else result, indent=2))
         return result
 
     def knowledge_note(self, picked: dict | None) -> str:
@@ -486,7 +722,7 @@ class Loop:
         failing = [c["cmd"] for c in checks if not c["ok"]]
         if failing:  # red checks: the fixer gets their output first; reviewers read code that passes
             self.run.log(f"{t['ref']} review{suffix}: checks failing ({', '.join(failing)}): fixing before review")
-            result = {"round": round_, "findings": [], "preExisting": [], "unmetCriteria": [], "checks": checks,
+            result = {"round": round_, "findings": [], "preExisting": [], "checks": checks,
                       "refuted": [], "sensitive": sensitive, "outOfPlan": outside, "skipped": "checks"}
             (self.run.dir / f"{t['id']}.round{round_}.json").write_text(json.dumps(result, indent=2))
             return result
@@ -535,7 +771,7 @@ class Loop:
             found = [f for f in found if "refuted" not in f]
             if refuted:
                 self.run.log(f"{t['ref']} review{suffix}: {len(refuted)} finding(s) refuted by the skeptics")
-        result = {"round": round_, "findings": found, "preExisting": pre_existing, "unmetCriteria": [], "checks": checks,
+        result = {"round": round_, "findings": found, "preExisting": pre_existing, "checks": checks,
                   "refuted": refuted, "sensitive": sensitive, "outOfPlan": outside}
         (self.run.dir / f"{t['id']}.round{round_}.json").write_text(json.dumps(result, indent=2))
         return result
@@ -548,7 +784,6 @@ class Loop:
                  if review.get("skipped") else [])
         lines += [f"{n}. [{f['severity']}, {f.get('class') or 'unclassified'}; {f['lens']} review] " + finding_text(f).replace("\n", "\n   ")
                  for n, f in enumerate(todo, 1)]
-        lines += [f"- [unmet criterion] {c}" for c in review["unmetCriteria"]]
         lines += [f"- [failing check] `{c['cmd']}`" + (f"\n  Output (tail):\n  " + c.get("tail", "").replace("\n", "\n  ") if c.get("tail") else "")
                   for c in review["checks"] if not c["ok"]]
         return todo, "\n".join(lines)
@@ -615,7 +850,7 @@ class Loop:
         diff = git_out(t["worktree"], "diff", "--cached", t["base"])
         if len(diff) > 40000:
             diff = diff[:40000] + "\n… (diff truncated; read the rest with git if you can)"
-        h = self.call(t, "handoff", "handoff", render(
+        prompt = render(
             "handoff", **self.values(t, status=status, plan=plan.get("planMarkdown") or plan.get("summary", ""),
                                      stat=git_out(t["worktree"], "diff", "--cached", "--stat", t["base"]), diff=diff,
                                      lastReview=last, whyNote=f"Why it needs a human: {res['why']}." if res["why"] else "",
@@ -624,7 +859,14 @@ class Loop:
                                                       "separately as pre-existing; do not repeat them in openFindings):\n"
                                                       + "\n".join(f"- {finding_text(f).splitlines()[0]}" for f in pre)) if pre else "",
                                      riskNote=(f"This change touches sensitive paths ({', '.join(sensitive)}); say in `risk` what a "
-                                               "human reviewer must check there.") if sensitive else "")), "handoff")
+                                               "human reviewer must check there.") if sensitive else ""))
+        # The handoff writes the note that ship reads and the commit that waiting tickets build on:
+        # a failed agent gets a second try, and two failures leave nothing to ship or build on.
+        retried = (self.run.dir / f"{t['id']}.handoff2.json").is_file()  # a resume reuses the retry's answer
+        h = (None if retried else self.call(t, "handoff", "handoff", prompt, "handoff")) or self.call(t, "handoff2", "handoff", prompt, "handoff")
+        if not h and res["status"] == "ready":
+            res.update(status="needs-human", why=f"the handoff step failed twice; `agentloop.py run --resume {self.run.id}` "
+                                                 "tries only the handoff again")
         if res["status"] == "ready" and self.commits:
             res["commit"], error = commit_ticket(t["worktree"], ((h or {}).get("commitMessage") or "").strip() or t["name"], t["base"])
             if error:
@@ -638,10 +880,20 @@ class Loop:
 
     def chain(self, t: dict, plan: dict) -> dict:
         try:
+            if self.halted(t["id"]):
+                raise TicketStopped()
             res = self.build(t, plan)
+        except TicketStopped:
+            self.mark_stopped(t)
+            return {"t": t, "status": "stopped", "why": self.stop_why(t["id"]),
+                    "rounds": self.ticket_state(t).get("rounds") or 0, "handoff": {}}
         except Exception as e:  # noqa: BLE001
             self.run.log(f"{t['ref']} build crashed: {e}")
             res = {"status": "needs-human", "why": f"build crashed: {e}", "rounds": 0}
+        return self.finish(t, plan, res)
+
+    def finish(self, t: dict, plan: dict, res: dict) -> dict:
+        """The handoff (note and commit), then the ticket is done in run.json."""
         h = self.handoff(t, plan, res)
         self.run.update(ticket=(t["id"], {"stage": "done", "status": res["status"], "why": res["why"],
                                           **({"commit": res.get("commit") or ""} if self.commits else {})}))
@@ -672,7 +924,13 @@ class Loop:
             k = self.ticket_state(x).get("resolves", 0) + 1  # a new label each time: a resume never reuses an old answer
             self.run.update(ticket=(x["id"], {"resolves": k}))
             self.run.log(f"{x['ref']}: {ask['why']}; a resolve agent combines them for {t['ref']}")
-            self.call(x, f"resolve{k}", "fix", ask["prompt"], "build")
+            try:
+                self.call(x, f"resolve{k}", "fix", ask["prompt"], "build")
+            except TicketStopped:
+                self.mark_stopped(x)
+                if self.halted(t["id"]):
+                    raise  # the ticket being moved was stopped too
+                return t, None, f"{x['ref']} was stopped"
             self.run.update(ticket=(x["id"], {"stage": "done"}))
         if not moved.get("ok"):
             why = moved.get("reason") or (f"{moved['resolve']['ref']} still {moved['resolve']['why']}" if moved.get("resolve")
@@ -689,8 +947,25 @@ class Loop:
     # --- the run --------------------------------------------------------------
 
     def execute(self) -> dict:
+        """Run the loop with a heartbeat. run.json records this process as the runner, so a resume
+        from a new process starts a fresh heartbeat under its own pid.
+
+        A stop request (stop.json, nudged by SIGUSR1) ends the named agents and, for the whole
+        run, returns without a finish time so `run --resume` can carry on."""
+        self._stop_run = False
+        self._stop_ids = set()
+        prev = arm_stop_signal()
+        try:
+            self.run.update(started=now(), finished=None, pid=os.getpid())
+            with Heartbeat(self.run.dir, self.run.heartbeat_seconds), StopWatch(self):
+                return self._execute()
+        finally:
+            if prev is not None:
+                signal.signal(signal.SIGUSR1, prev)
+                _STOP_WAKE.clear()
+
+    def _execute(self) -> dict:
         tickets = self.run.tickets
-        self.run.update(started=now(), finished=None)
         self.run.log(f"run {self.run.id}: {len(tickets)} ticket(s), tools " +
                      ", ".join(f"{s}={self.run.tool(s)}" for s in STAGES))
 
@@ -698,8 +973,17 @@ class Loop:
         # A ticket that waits for others of this run is planned once, after it is moved onto their
         # code: a plan made before that code exists is thrown away, and a false "infeasible" would stop it.
         blockers_of = lambda t: {i for i in t.get("waitFor") or [] if i in refs} if self.stacking else set()  # noqa: E731
+        def one_plan(t: dict):
+            if blockers_of(t):
+                return None  # planned later, once it has been moved onto the tickets it waits for
+            try:
+                return self.plan(t)
+            except TicketStopped:
+                self.mark_stopped(t)
+                return STOPPED
+
         with ThreadPoolExecutor(self.parallel) as pool:
-            plans = list(pool.map(lambda t: None if blockers_of(t) else self.plan(t), tickets))
+            plans = list(pool.map(one_plan, tickets))
 
         batch, deferred, needs_human, taken = [], [], [], {}
         later = []  # {t, plan, on}: tickets that wait for others of this run (when it stacks)
@@ -722,6 +1006,8 @@ class Loop:
             self.run.log(f"{t['ref']}: {why}")
 
         for t, plan in zip(tickets, plans):
+            if plan is STOPPED:
+                continue
             if blockers_of(t):
                 hold(t, None, blockers_of(t))  # restack plans it
                 continue
@@ -751,8 +1037,13 @@ class Loop:
         if needs_human:
             self.run.log("needs a human: " + ", ".join(n["ref"] for n in needs_human))
 
+        if self.run_halted():
+            return self.abort()
+
         if self.run.plan_only:
             for t in [t for t, _ in batch] + [w["t"] for w in later]:
+                if self.ticket_state(t).get("status") == "stopped":
+                    continue
                 self.run.update(ticket=(t["id"], {"stage": "planned", "status": "planned"}))
             summary = {"stoppedAfter": "plan", "plans": [{"id": t["id"], "ref": t["ref"], **plan} for t, plan in batch],
                        "waiting": [{"id": w["t"]["id"], "ref": w["t"]["ref"], "waitsFor": sorted(w["on"])} for w in later],
@@ -772,14 +1063,28 @@ class Loop:
         stacks: dict = {}            # id -> how many times it was moved onto other tickets
 
         with ThreadPoolExecutor(self.parallel) as pool:
+            def stopped_result(t: dict) -> None:
+                self.mark_stopped(t)
+                results[t["id"]] = {"t": t, "status": "stopped", "why": self.stop_why(t["id"]), "rounds": 0, "handoff": {}}
+                order.append(t["id"])
+
             def start(t: dict, plan: dict) -> None:
+                if self.halted(t["id"]):
+                    stopped_result(t)
+                    return
                 mine = claims(plan, exclusive)
                 for c in mine:
                     holding[c] = t
                 running[pool.submit(self.chain, t, plan)] = (t, mine)
 
             def wake() -> None:
+                if self.run_halted():
+                    return
                 for w in list(later):
+                    if self.halted(w["t"]["id"]):
+                        later.remove(w)
+                        stopped_result(w["t"])
+                        continue
                     if len(running) >= self.parallel:
                         break
                     if not all(i in results for i in w["on"]):
@@ -793,15 +1098,20 @@ class Loop:
                         continue
                     if w["on"]:
                         n = stacks[t["id"]] = stacks.get(t["id"], 0) + 1
-                        t, plan, why = self.restack(t, w["on"], order, n)
+                        try:
+                            t, plan, why = self.restack(t, w["on"], order, n)
+                        except TicketStopped:
+                            stopped_result(w["t"])
+                            continue
                         if why:
                             results[t["id"]] = {"status": "needs-human"}
                             human(t, why)
                             continue
                     clashes = [c for c in sorted(claims(plan, exclusive)) if c in holding]
                     if clashes:
-                        self.run.log(f"{t['ref']}: overlaps a running ticket on {place(clashes[0])}")
-                        hold(t, plan, {holding[c]["id"] for c in clashes})
+                        on = {holding[c]["id"] for c in clashes}
+                        self.run.log(f"{t['ref']}: overlaps {names(on)} on {place(clashes[0])}")
+                        hold(t, plan, on)
                         continue
                     start(t, plan)
 
@@ -813,6 +1123,9 @@ class Loop:
                     t, mine = running.pop(f)
                     try:
                         r = f.result()
+                    except TicketStopped:
+                        r = {"t": t, "status": "stopped", "why": self.stop_why(t["id"]), "rounds": 0, "handoff": {}}
+                        self.mark_stopped(t)
                     except Exception as e:  # noqa: BLE001 - one crashed ticket must not stop the others
                         r = {"t": t, "status": "needs-human", "why": f"crashed: {e}", "rounds": 0, "handoff": {}}
                         self.run.update(ticket=(t["id"], {"stage": "done", "status": r["status"], "why": r["why"]}))
@@ -823,12 +1136,24 @@ class Loop:
                         if holding.get(c) is t:
                             del holding[c]
                 wake()
+        if self.run_halted():
+            for w in later:
+                self.mark_stopped(w["t"])
+            return self.abort()
         for w in later:
             defer(w["t"], f"waits on {names(w['on'])}, which did not finish")
 
         position = {t["id"]: i for i, t in enumerate(tickets)}
         base = {t["id"]: t["base"] for t in self.run.tickets}  # a finished ticket may have been put on another since
         done = sorted((r for r in results.values() if "t" in r), key=lambda r: position[r["t"]["id"]])
+        stopped = [{"id": r["t"]["id"], "ref": r["t"]["ref"], "reason": r.get("why") or ""} for r in done if r["status"] == "stopped"]
+        seen = {item["id"] for item in stopped}
+        for t in tickets:  # stopped during planning, before it had a result
+            if t["id"] in seen:
+                continue
+            st = self.ticket_state(t)
+            if st.get("status") == "stopped":
+                stopped.append({"id": t["id"], "ref": t["ref"], "reason": st.get("why") or ""})
         summary = {
             "ready": [{"id": r["t"]["id"], "ref": r["t"]["ref"], "name": r["t"]["name"], "branch": r["t"]["branch"],
                        "base": base.get(r["t"]["id"], r["t"]["base"]),
@@ -837,17 +1162,30 @@ class Loop:
                        **{k: r["handoff"].get(k) for k in ("commitMessage", "prTitle", "prChanges")}}
                       for r in done if r["status"] == "ready"],
             "needsHuman": needs_human + [{"id": r["t"]["id"], "ref": r["t"]["ref"], "name": r["t"]["name"], "question": r["why"]}
-                                         for r in done if r["status"] != "ready"],
+                                         for r in done if r["status"] not in ("ready", "stopped")],
             "deferred": deferred,
+            "stopped": stopped,
         }
         self.run.update(summary=summary, finished=now())
         self.run.log(f"run {self.run.id} finished")
         return summary
 
 
+def run_state(state: dict) -> str:
+    """The header's word for the run: its liveness when status added it."""
+    if state.get("finished"):
+        return "finished " + state["finished"]
+    live = state.get("liveness")
+    if live == "stopped":
+        return f"stopped; resume with `agentloop.py run --resume {state.get('id')} --detach`"
+    if live == "quiet":
+        return f"quiet: no change for {state['quietMinutes']} min" if state.get("quietMinutes") else "quiet"
+    return "running"
+
+
 def status_text(state: dict) -> str:
     """A short human report of a run, finished or not."""
-    out = [f"Run {state.get('id')} ({'finished ' + state['finished'] if state.get('finished') else 'running'}; started {state.get('started') or state.get('created')})"]
+    out = [f"Run {state.get('id')} ({run_state(state)}; started {state.get('started') or state.get('created')})"]
     for tid, t in (state.get("tickets") or {}).items():
         extra = (f", {t['rounds']} fix round(s)" if t.get("rounds") else "") + (", HIGH RISK" if t.get("risk") == "high" else "")
         out.append(f"- {t.get('ref', tid)} {t.get('name', '')}: {t.get('status') or t.get('stage')}{extra}"

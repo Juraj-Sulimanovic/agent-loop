@@ -30,5 +30,3 @@ Return the handoff the next agents on this project will read:
 - `testing`: how the change was verified (the checks, the tests added, anything run by hand) and what it showed.
 - `risk`: what could go wrong once it ships, and who or what would notice.
 - `revert`: how to undo it (a plain revert, or the extra step a migration, data change or config needs).
-
-{{saveNote}}

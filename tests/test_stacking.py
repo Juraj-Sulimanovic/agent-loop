@@ -1,4 +1,4 @@
-"""Stacking in a Workflow run: waiting tickets, the handoff commit and `wf stack`, on real git repos.
+"""Stacking during a run: waiting tickets, the handoff commit and the stack step, on real git repos.
 
     python3 -m unittest discover -s tests
 """
@@ -18,6 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 sys.stdin = io.StringIO("")
 import agentloop as al  # noqa: E402
+import runner  # noqa: E402
 
 
 def git(*args, cwd=None):
@@ -60,39 +61,34 @@ class Repo(unittest.TestCase):
             al.main(list(argv))
         return out.getvalue()
 
-    def start(self, *ids):
-        args = json.loads(self.cli("wf", "start", *ids))
-        self.run_id = args["run"]
-        self.run_dir = Path(args["runDir"])
-        return args
-
-    def test_wf_start_writes_the_script_and_wf_build_turns_planning_off(self):
-        a = self.start("1", "--plan")
-        script = Path(a["script"])
-        self.assertEqual(script, self.run_dir / "workflow.js")
-        text = script.read_text()
-        self.assertTrue(text.startswith("export const meta = {"))
-        self.assertIn('const RUN_ARGS = {"run": "' + self.run_id, text)
-        self.assertIn('"planOnly": true', text)
-        out = json.loads(self.cli("wf", "build", self.run_id))
-        self.assertEqual(out["script"], str(script))
-        self.assertIn('"planOnly": false', script.read_text())
-        self.assertFalse(json.loads((self.run_dir / "run.json").read_text())["planOnly"])
-
-    def worktree(self, tid):
-        return self.tmp / "app-worktrees" / tid
+    def start(self, *ids, plan_only=False):
+        """Prepare a run of `ids` (default: every ready ticket), as `agentloop.py run` does before its loop."""
+        with redirect_stdout(io.StringIO()):
+            self.run = al.new_run(al.require_project(), list(ids), plan_only=plan_only)
+        self.run_id, self.run_dir = self.run.id, self.run.dir
+        return self.run
 
     def finish_ready(self, tid, change="y = 1\n", message=None):
-        """What a ticket's loop leaves behind: a staged change and a ready handoff."""
+        """What a ticket's loop leaves behind: a staged change, then its handoff (note and commit)."""
         wt = self.worktree(tid)
         (wt / f"t{tid}.py").write_text(change)
         git("-C", str(wt), "add", "-A")
-        (self.run_dir / f"{tid}.handoff.json").write_text(json.dumps({
-            "summary": "s", "decisions": [], "followUps": [], "openFindings": [], "commitMessage": message or f"feat: ticket {tid}",
-            "prTitle": "T", "prChanges": [], "testing": "", "risk": "", "revert": "", "status": "ready", "why": "", "rounds": 0,
-            "plan": f"# Plan {tid}",
-            "sensitive": [], "preExisting": [], "findings": []}))
-        return json.loads(self.cli("wf", "handoff", self.run_id, "--id", tid))
+        return self.handoff(tid, message)
+
+    def handoff(self, tid, message=None):
+        def agent(**_):
+            return {"summary": "s", "decisions": [], "followUps": [], "openFindings": [], "commitMessage": message or f"feat: ticket {tid}",
+                    "prTitle": "T", "prChanges": [], "testing": "", "risk": "", "revert": ""}
+        t = next(x for x in self.run.tickets if x["id"] == tid)
+        with redirect_stdout(io.StringIO()):
+            r = runner.Loop(self.run, agent).finish(t, {"planMarkdown": f"# Plan {tid}"}, {"status": "ready", "why": "", "rounds": 0})
+        return {"status": r["status"], "commit": r.get("commit") or ""}
+
+    def stack(self, tid, onto, needs=""):
+        return al.stack_ticket(al.require_project(), self.run, tid, onto, [x for x in needs.split(",") if x])
+
+    def worktree(self, tid):
+        return self.tmp / "app-worktrees" / tid
 
     def add_tickets(self, *more, **cfg):
         path = self.state / "tickets.json"
@@ -104,34 +100,15 @@ class Repo(unittest.TestCase):
     def skipped(self):
         return {x["id"]: x["error"] for x in json.loads((self.run_dir / "run.json").read_text())["skipped"]}
 
-    def stack(self, tid, onto, needs=""):
-        return json.loads(self.cli("wf", "stack", self.run_id, "--id", tid, "--onto", onto, *(["--needs", needs] if needs else [])))
-
-
 class StackingTest(Repo):
-    def test_wf_checks_lists_the_files_outside_the_plan(self):
-        self.start("1")
-        wt = self.worktree("1")
-        for f in ("t1.py", "extra.py", "uv.lock"):
-            (wt / f).write_text("x\n")
-        git("-C", str(wt), "add", "-A")
-        checks = lambda *more: json.loads(self.cli("wf", "checks", str(wt), "--base", "origin/main", "--files", "t1.py", *more))  # noqa: E731
-        first = checks()
-        self.assertEqual((first["outOfPlan"], first["scopeFiles"]), (["extra.py"], ["extra.py"]))
-        (wt / "t1.py").write_text("y\n")  # a fix that leaves extra.py alone and adds new.py
-        (wt / "new.py").write_text("n\n")
-        git("-C", str(wt), "add", "-A")
-        again = checks("--since", first["tree"])
-        self.assertEqual((again["outOfPlan"], again["scopeFiles"]), (["extra.py", "new.py"], ["new.py"]))
-
     def test_a_ticket_blocked_by_one_in_the_run_waits_for_it(self):
         self.add_tickets({"id": 7, "name": "Seven", "status": "Todo", "blockers": [2]})  # a chain: 7 -> 2 -> 1
-        args = self.start()
-        by = {t["id"]: t for t in args["tickets"]}
+        run = self.start()
+        by = {t["id"]: t for t in run.tickets}
         self.assertEqual(sorted(by), ["1", "2", "3", "7"])
         self.assertEqual((by["2"]["waitFor"], by["7"]["waitFor"]), (["1"], ["2"]))
         self.assertNotIn("waitFor", by["1"])
-        self.assertTrue(args["project"]["commitAtHandoff"])
+        self.assertTrue(run.project["commitAtHandoff"])
 
     def test_a_ticket_whose_blocker_is_skipped_stays_out_of_the_run(self):
         """#5 is blocked by #4, which no run makes; #1's setup fails. A ticket that waits on a skipped
@@ -144,8 +121,8 @@ class StackingTest(Repo):
         p = al.require_project()
         ids, waiting = al.select_tickets(p, al.snapshot(p), [])   # a sprint: #5 and #6 do not join
         self.assertEqual((ids, waiting), (["1", "3", "2", "7"], {"2": ["1"], "7": ["2"]}))
-        args = self.start("1", "2", "3", "5", "6", "7")           # asked for by id: skipped, with the reason
-        self.assertEqual([t["id"] for t in args["tickets"]], ["3"])
+        run = self.start("1", "2", "3", "5", "6", "7")            # asked for by id: skipped, with the reason
+        self.assertEqual([t["id"] for t in run.tickets], ["3"])
         skipped = self.skipped()
         self.assertEqual((skipped["5"], skipped["6"]), ("waiting on #4", "waiting on #5; #5 is not in this run (waiting on #4)"))
         self.assertIn("setup failed", skipped["1"])
@@ -165,13 +142,12 @@ class StackingTest(Repo):
         self.assertIn(f"commit: {out['commit']}", note)
         state = json.loads((self.run_dir / "run.json").read_text())["tickets"]["1"]
         self.assertEqual((state["status"], state["commit"]), ("ready", out["commit"]))
-        self.assertEqual((self.state / "plans" / "1.md").read_text(), "# Plan 1\n")  # the workflow's plan reaches the plans folder
 
     def test_a_second_handoff_keeps_the_commit(self):
         """A resumed run replays the handoff: the ticket stays ready on the commit it has."""
         self.start("1")
         first = self.finish_ready("1")["commit"]
-        again = json.loads(self.cli("wf", "handoff", self.run_id, "--id", "1"))
+        again = self.handoff("1")
         self.assertEqual((again["status"], again["commit"]), ("ready", first))
 
     def test_a_failing_commit_hook_makes_the_ticket_need_you(self):
@@ -186,7 +162,7 @@ class StackingTest(Repo):
     def test_stack_moves_a_waiting_ticket_onto_its_blockers_commit(self):
         self.start()
         commit = self.finish_ready("1")["commit"]
-        out = json.loads(self.cli("wf", "stack", self.run_id, "--id", "2", "--onto", "1"))
+        out = self.stack("2", "1")
         self.assertTrue(out["ok"], out)
         self.assertEqual(out["base"], "feat/1-one")
         self.assertEqual(git("-C", str(self.worktree("2")), "rev-parse", "HEAD"), commit)
@@ -197,17 +173,17 @@ class StackingTest(Repo):
         two = self.finish_ready("2")["commit"]
         self.assertIn("base: feat/1-one", (self.state / "handoffs" / "2.md").read_text())
         # a resumed run asks again: the ticket has built by now and stays as it is
-        again = json.loads(self.cli("wf", "stack", self.run_id, "--id", "2", "--onto", "1"))
+        again = self.stack("2", "1")
         self.assertEqual((again["ok"], again["base"]), (True, "feat/1-one"))
         self.assertEqual(git("-C", str(self.worktree("2")), "rev-parse", "HEAD"), two)
 
     def test_stack_guards(self):
         self.start()
-        out = json.loads(self.cli("wf", "stack", self.run_id, "--id", "2", "--onto", "1"))
+        out = self.stack("2", "1")
         self.assertIn("#1 is not committed and ready; finish it first", out["reason"])
         self.finish_ready("1")
         (self.worktree("2") / "a.py").write_text("changed\n")
-        out = json.loads(self.cli("wf", "stack", self.run_id, "--id", "2", "--onto", "1"))
+        out = self.stack("2", "1")
         self.assertIn("#2 has changes in its worktree", out["reason"])
         self.assertIn("commit or discard them", out["reason"])
         git("-C", str(self.worktree("2")), "checkout", "-q", "a.py")
@@ -216,10 +192,10 @@ class StackingTest(Repo):
         git("-C", str(self.clone), "add", "-A")
         git("-C", str(self.clone), "commit", "-qm", "main moves on")
         git("-C", str(self.clone), "push", "-q", "origin", "main")
-        out = json.loads(self.cli("wf", "stack", self.run_id, "--id", "2", "--onto", "1"))
+        out = self.stack("2", "1")
         self.assertIn("#1's branch is 1 commit(s) behind origin/main; rebase it", out["reason"])
         git("-C", str(self.worktree("2")), "commit", "-q", "--allow-empty", "-m", "old work")
-        out = json.loads(self.cli("wf", "stack", self.run_id, "--id", "2", "--onto", "1"))
+        out = self.stack("2", "1")
         self.assertIn("#2 has commits of its own: its branch is 1 ahead of origin/main", out["reason"])
         self.assertIn("reset --hard origin/main", out["reason"])
 
@@ -282,28 +258,11 @@ class StackingTest(Repo):
             if t["id"] == "3":
                 t["base"] = "feat/1-one"
         (self.run_dir / "run.json").write_text(json.dumps(state))
+        self.run = runner.Run.load(self.run_dir)
         out = self.stack("2", "1", "3")
         self.assertFalse(out["ok"])
         self.assertIn("#1 cannot move onto #3: #3 build on it", out["reason"])
         self.assertEqual(git("-C", str(self.worktree("2")), "rev-parse", "HEAD"), git("-C", str(self.clone), "rev-parse", "origin/main"))
-
-    def test_finish_trusts_run_json_over_the_workflow_summary(self):
-        """The workflow says both are ready: #1's commit failed, and #3 never wrote a handoff."""
-        self.start("1", "3")
-        hook = Path(git("-C", str(self.clone), "rev-parse", "--path-format=absolute", "--git-common-dir")) / "hooks" / "pre-commit"
-        hook.write_text("#!/bin/sh\nexit 1\n")
-        hook.chmod(0o755)
-        self.finish_ready("1")
-        (self.run_dir / "summary.json").write_text(json.dumps({"ready": [{"id": i, "ref": f"#{i}", "name": i} for i in ("1", "3")],
-                                                               "needsHuman": [], "deferred": []}))
-        self.cli("wf", "finish", self.run_id)
-        state = json.loads((self.run_dir / "run.json").read_text())
-        self.assertEqual(state["summary"]["ready"], [])
-        why = {n["id"]: n["question"] for n in state["summary"]["needsHuman"]}
-        self.assertIn("the handoff commit failed", why["1"])
-        self.assertIn("the handoff step did not finish", why["3"])
-        self.assertEqual(state["tickets"]["3"]["status"], "needs-human")
-
 
 class WithoutCommitsTest(Repo):
     """With commitAtHandoff off, nothing changes: no commit, blocked tickets stay out of the run."""
@@ -312,8 +271,8 @@ class WithoutCommitsTest(Repo):
         super().setUp(commits=False)
 
     def test_a_ticket_blocked_by_one_in_the_run_waits_for_it(self):
-        args = self.start()
-        self.assertEqual(sorted(t["id"] for t in args["tickets"]), ["1", "3"])
+        run = self.start()
+        self.assertEqual(sorted(t["id"] for t in run.tickets), ["1", "3"])
 
     def test_the_handoff_commits_a_ready_ticket(self):
         self.start("1")

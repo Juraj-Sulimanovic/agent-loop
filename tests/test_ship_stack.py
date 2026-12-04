@@ -43,6 +43,8 @@ class ShipStackTest(unittest.TestCase):
     start = Repo.start
     worktree = Repo.worktree
     finish_ready = Repo.finish_ready
+    handoff = Repo.handoff
+    stack_on = Repo.stack
 
     def setUp(self):
         self.setUp_()
@@ -62,7 +64,7 @@ class ShipStackTest(unittest.TestCase):
         """Ready tickets 1, 2 (stacked on 1) and 3, finished in `order`."""
         self.start()
         self.finish_ready("1")
-        self.cli("wf", "stack", self.run_id, "--id", "2", "--onto", "1")
+        self.stack_on("2", "1")
         self.finish_ready("2", change="two = 2\n")
         self.finish_ready("3", change="three = 3\n")
         for n, tid in enumerate(order):

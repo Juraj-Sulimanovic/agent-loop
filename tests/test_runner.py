@@ -9,9 +9,12 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -57,7 +60,7 @@ class FakeAdapter:
             return {"findings": []}
         if label.startswith("verify"):
             return {"verdict": "refuted" if self.refute else "confirmed", "severity": "major", "reason": "checked"}
-        if label == "handoff":
+        if label.startswith("handoff"):
             return {"summary": f"Did {tid}.", "decisions": ["Keep it simple."], "followUps": [], "openFindings": [],
                     "commitMessage": f"feat: ticket {tid}", "prTitle": f"Ticket {tid}", "prChanges": ["Adds it"]}
         raise AssertionError(label)
@@ -120,6 +123,29 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(again["ready"], first["ready"])
         self.assertEqual(again["needsHuman"], first["needsHuman"])
 
+    def test_usage_is_saved_on_the_result_file_and_kept_from_the_stages(self):
+        fake = FakeAdapter()
+        usage = {"tool": "codex", "model": "gpt-5", "durationMs": 1200, "inputTokens": 10, "outputTokens": 2, "exitCode": 0}
+
+        def with_usage(**kw):
+            return {**fake(**kw), "usage": usage}
+        run_dir = self.tmp / "runs" / "r1"
+        first = self.execute(self.make_run(["3"]), with_usage)
+        self.assertEqual(json.loads((run_dir / "3.plan.json").read_text())["usage"], usage)
+        self.assertEqual(json.loads((run_dir / "3.handoff.json").read_text())["usage"], usage)
+        # nothing the stages build from an answer carries it
+        self.assertNotIn("usage", (self.tmp / "handoffs" / "3.md").read_text())
+        self.assertNotIn("usage", json.loads((run_dir / "3.round0.json").read_text()))
+        self.assertNotIn("usage", first["ready"][0])
+        # a resume reads the saved answers without passing usage on
+        seen = []
+        loop = runner.Loop(runner.Run.load(run_dir), FakeAdapter(fail=True), lambda worktree, checks: [])
+        seen.append(loop.call(ticket("3"), "plan", "plan", "p", "plan"))
+        self.assertNotIn("usage", seen[0])
+        self.assertEqual(seen[0]["files"], FILES["3"])
+        again = self.execute(runner.Run.load(run_dir), FakeAdapter(fail=True))
+        self.assertEqual(again["ready"], first["ready"])
+
     def test_plan_only(self):
         fake = FakeAdapter()
         summary = self.execute(self.make_run(["1", "2", "6"], plan_only=True), fake)
@@ -145,6 +171,56 @@ class LoopTest(unittest.TestCase):
         summary = self.execute(self.make_run(["3", "7"]), flaky)
         self.assertEqual([r["ref"] for r in summary["ready"]], ["#7"])
         self.assertEqual(summary["needsHuman"][0]["question"], "implementer failed")
+
+    def handoff_fails(self, tid, times):
+        """An adapter whose handoff agent for `tid` fails `times` times; records the handoff labels."""
+        labels, fake = [], FakeAdapter()
+
+        def adapter(**kw):
+            name = Path(kw["log_path"]).name
+            if name.startswith(f"{tid}.handoff"):
+                labels.append(name.split(".")[1])
+                if len(labels) <= times:
+                    raise RuntimeError("the agent died")
+            return fake(**kw)
+        return adapter, labels
+
+    def test_a_handoff_that_fails_once_gets_a_second_try(self):
+        adapter, labels = self.handoff_fails("3", 1)
+        summary = self.execute(self.make_run(["3"]), adapter)
+        self.assertEqual(labels, ["handoff", "handoff2"])
+        self.assertEqual(summary["ready"][0]["commitMessage"], "feat: ticket 3")
+        self.assertEqual(al.read_handoff(self.tmp / "handoffs" / "3.md")["status"], "ready")
+        again = self.execute(runner.Run.load(self.tmp / "runs" / "r1"), FakeAdapter(fail=True))  # a resume calls no agent
+        self.assertEqual(again["ready"], summary["ready"])
+
+    def test_a_handoff_that_fails_twice_needs_you_and_its_waiter_is_deferred(self):
+        adapter, labels = self.handoff_fails("3", 2)
+        run = self.make_run(["3", "7"], commitAtHandoff=True)
+        run.tickets[1]["waitFor"] = ["3"]
+        run.save()
+
+        def stack(*a):
+            raise AssertionError("never stacked on unfinished work")
+        with redirect_stdout(io.StringIO()):
+            summary = runner.Loop(run, adapter, lambda worktree, checks: [], stack=stack).execute()
+        self.assertEqual(labels, ["handoff", "handoff2"])
+        self.assertEqual(summary["ready"], [])
+        # no note to ship from and no commit: /w/3 is no repository, so a commit would have failed differently
+        self.assertEqual([(n["ref"], n["question"]) for n in summary["needsHuman"]],
+                         [("#3", "the handoff step failed twice; `agentloop.py run --resume r1` tries only the handoff again")])
+        self.assertEqual(summary["deferred"], [{"id": "7", "ref": "#7", "reason": "waits on #3, which did not finish ready"}])
+        self.assertEqual(al.read_handoff(self.tmp / "handoffs" / "3.md")["status"], "needs-human")
+        # the resume it suggests calls only the handoff again: every other answer is saved
+        fake, calls = FakeAdapter(), []
+
+        def counting(**kw):
+            calls.append(Path(kw["log_path"]).name.split(".")[1])
+            return fake(**kw)
+        run = runner.Run.load(self.tmp / "runs" / "r1")
+        with redirect_stdout(io.StringIO()):
+            runner.Loop(run, counting, lambda worktree, checks: [], stack=stack).execute()
+        self.assertEqual([c for c in calls if not c.startswith("handoff")], [])
 
     def test_refuted_findings_do_not_block(self):
         fake = FakeAdapter(refute=True)
@@ -226,7 +302,8 @@ class LoopTest(unittest.TestCase):
         self.assertIn("the last fix was not reviewed", prompts["handoff"])
         self.assertIn("- [major] a.py x", prompts["handoff"])                # round 0's finding, not "raised nothing"
 
-    def test_files_outside_the_plan_go_to_the_spec_reviewer(self):
+    def scope_run(self, **project):
+        """Ticket #1 in a real worktree: its plan names a.py, its change also stages extra.py and a lockfile."""
         wt = self.tmp / "wt"
         wt.mkdir()
         g = lambda *a: subprocess.run(["git", "-C", str(wt), *a], check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
@@ -238,9 +315,20 @@ class LoopTest(unittest.TestCase):
         for f, text in (("a.py", "x = 1\n"), ("extra.py", "y = 1\n"), ("poetry.lock", "lock\n")):
             (wt / f).write_text(text)
         g("add", "-A")
-        run = self.make_run(["1"])
+        run = self.make_run(["1"], **project)
         run.tickets[0].update(worktree=str(wt), base=base)
         run.save()
+        return run, wt, g
+
+    def test_without_the_spec_lens_the_first_lens_judges_the_scope(self):
+        run, _, _ = self.scope_run(review={"lenses": ["correctness", "standards"]})
+        recording, prompts = self.recorder(FakeAdapter())
+        self.execute(run, recording)
+        self.assertIn("- `extra.py`", prompts["review-correctness"])
+        self.assertNotIn("extra.py", prompts["review-standards"])
+
+    def test_files_outside_the_plan_go_to_the_spec_reviewer(self):
+        run, wt, g = self.scope_run()
         fake = FakeAdapter()
         recording, prompts = self.recorder(fake)
 
@@ -273,6 +361,152 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(len(merged), 2)
         worst = next(f for f in merged if f["file"] == "a.py")
         self.assertEqual((worst["severity"], worst["lens"]), ("blocker", "correctness, standards"))
+
+    # --- heartbeat and liveness ------------------------------------------------
+
+    def dead_pid(self):
+        proc = subprocess.Popen([sys.executable, "-c", ""])
+        proc.wait()  # reaped, so the pid is gone, not a zombie
+        return proc.pid
+
+    def backdate(self, *paths, seconds):
+        t = time.time() - seconds
+        for p in paths:
+            os.utime(p, (t, t))
+
+    def beat_threads(self):
+        return [th for th in threading.enumerate() if th.name == "agent-loop-heartbeat" and th.is_alive()]
+
+    def test_a_live_run_refreshes_its_heartbeat_and_stops_it_at_the_end(self):
+        run = self.make_run(["3"])
+        run.heartbeat_seconds = 0.02
+        fake, seen = FakeAdapter(), []
+
+        def slow(**kw):
+            if kw["log_path"].name.startswith("3.implement"):
+                for _ in range(10):  # one long agent call
+                    time.sleep(0.02)
+                    beat = json.loads((run.dir / "heartbeat.json").read_text())
+                    seen.append((beat["time"], beat["pid"], runner.liveness(run.dir, run.state(), interval=0.02)))
+            return fake(**kw)
+
+        self.execute(run, slow)
+        self.assertGreaterEqual(len({t for t, _, _ in seen}), 2)            # it refreshed during the call
+        self.assertEqual({(pid, live) for _, pid, live in seen}, {(os.getpid(), "running")})
+        self.assertEqual(run.state()["pid"], os.getpid())
+        self.assertEqual(runner.liveness(run.dir, run.state(), interval=0.02), "finished")
+        self.assertEqual(self.beat_threads(), [])
+        last = (run.dir / "heartbeat.json").stat().st_mtime_ns
+        time.sleep(0.1)
+        self.assertEqual((run.dir / "heartbeat.json").stat().st_mtime_ns, last)  # no more beats
+
+    def test_a_stale_heartbeat_with_a_dead_runner_is_stopped(self):
+        run = self.make_run(["3"])
+        (run.dir / "heartbeat.json").write_text("{}")
+        self.backdate(run.dir / "heartbeat.json", seconds=60)
+        run.update(pid=self.dead_pid())
+        self.assertEqual(runner.liveness(run.dir, run.state(), interval=5), "stopped")
+        run.update(pid=os.getpid())                                         # alive: a late beat is not a stop
+        self.assertEqual(runner.liveness(run.dir, run.state(), interval=5), "running")
+        (run.dir / "heartbeat.json").unlink()                               # a run from before the heartbeat
+        run.update(pid=self.dead_pid())
+        self.assertEqual(runner.liveness(run.dir, run.state(), interval=5), "stopped")
+        run.update(finished=runner.now())
+        self.assertEqual(runner.liveness(run.dir, run.state(), interval=5), "finished")
+
+    def test_a_live_run_with_nothing_written_for_ten_minutes_is_quiet(self):
+        run = self.make_run(["3"])
+        run.update(pid=os.getpid())
+        (run.dir / "log.txt").write_text("started\n")
+        (run.dir / "3.implement.log").write_text("…")
+        (run.dir / "heartbeat.json").write_text("{}")
+        self.backdate(run.dir / "run.json", run.dir / "log.txt", seconds=11 * 60)
+        self.assertEqual(runner.liveness(run.dir, run.state(), interval=5), "running")  # an agent log still moves
+        self.backdate(run.dir / "3.implement.log", seconds=11 * 60)
+        self.assertEqual(runner.liveness(run.dir, run.state(), interval=5), "quiet")
+        self.assertIn("quiet: no change for 11 min", runner.status_text({**run.state(), "liveness": "quiet", "quietMinutes": 11}))
+
+    def _block(self, run, label_of, request, waiting_for=1):
+        """An adapter that runs `sleep` for the named stages, so a stop has a real process to end.
+        `request()` runs once `waiting_for` of those processes are in the live set."""
+        import adapters
+        fake = FakeAdapter()
+        asked = threading.Event()
+
+        def adapter(**kw):
+            name = Path(kw["log_path"]).name
+            tid, label = name.split(".")[:2]
+            if label_of(tid, label):
+                if not asked.is_set():
+                    asked.set()
+
+                    def ask():
+                        for _ in range(150):
+                            if adapters.live.count() >= waiting_for:
+                                request()
+                                return
+                            time.sleep(0.02)
+                        request()  # ask anyway: a missed wait should still end the sleep
+
+                    threading.Thread(target=ask, daemon=True).start()
+                adapters.run(["sleep", "30"], self.tmp, 60, Path(kw["log_path"]))
+            return fake(**kw)
+
+        return adapter
+
+    def test_stopping_the_run_ends_its_agents_and_resume_continues(self):
+        run = self.make_run(["1", "3"])
+        summary = self.execute(run, self._block(
+            run, lambda tid, label: label == "implement",
+            lambda: (run.dir / "stop.json").write_text(json.dumps({"tickets": None})), waiting_for=2))
+        self.assertIs(summary.get("stopped"), True)  # the run itself stopped: not a finished run with a stopped ticket
+        self.assertIsNone(run.state().get("finished"))
+        self.assertEqual(run.state()["tickets"]["1"]["status"], "stopped")
+        self.assertEqual(run.state()["tickets"]["3"]["status"], "stopped")
+        self.assertEqual(run.state()["tickets"]["1"]["why"], "the run was stopped")
+        self.assertFalse((run.dir / "1.implement.json").is_file())  # the killed stage is run again on resume
+        self.assertTrue((run.dir / "1.plan.json").is_file())
+        self.assertEqual(self.beat_threads(), [])
+        again = runner.Run.load(run.dir)
+        done = self.execute(again, FakeAdapter())
+        self.assertEqual(sorted(r["ref"] for r in done["ready"]), ["#1", "#3"])
+        self.assertTrue(run.state().get("finished"))
+
+    def test_stopping_one_ticket_lets_the_other_finish(self):
+        run = self.make_run(["1", "3"])
+        summary = self.execute(run, self._block(
+            run, lambda tid, label: tid == "1" and label == "implement",
+            lambda: (run.dir / "stop.json").write_text(json.dumps({"tickets": ["1"]}))))
+        self.assertEqual([s["ref"] for s in summary["stopped"]], ["#1"])
+        self.assertEqual([r["ref"] for r in summary["ready"]], ["#3"])
+        self.assertTrue(run.state().get("finished"))
+        self.assertEqual(run.state()["tickets"]["1"]["why"], "stopped")
+        self.assertFalse((run.dir / "1.implement.json").is_file())
+        self.assertNotIn("#1", [n["ref"] for n in summary["needsHuman"]])
+        again = runner.Run.load(run.dir)
+        done = self.execute(again, FakeAdapter())
+        self.assertEqual(sorted(r["ref"] for r in done["ready"]), ["#1", "#3"])
+
+    def test_a_resume_starts_a_fresh_heartbeat(self):
+        run = self.make_run(["3"])
+        run.heartbeat_seconds = 0.02
+        fake = FakeAdapter()
+
+        def dies(**kw):
+            if kw["log_path"].name.startswith("3.review"):
+                raise Stop()
+            return fake(**kw)
+
+        with self.assertRaises(Stop):
+            self.execute(run, dies)
+        self.assertEqual(self.beat_threads(), [])
+        self.backdate(run.dir / "heartbeat.json", seconds=60)
+        old = (run.dir / "heartbeat.json").stat().st_mtime
+        again = runner.Run.load(run.dir)
+        again.heartbeat_seconds = 0.02
+        self.execute(again, FakeAdapter())
+        self.assertGreater((run.dir / "heartbeat.json").stat().st_mtime, old)
+        self.assertEqual(runner.liveness(run.dir, again.state()), "finished")
 
     def test_prompts_render_without_leftover_placeholders(self):
         t = ticket("1")
@@ -333,11 +567,73 @@ class RunCommandTest(unittest.TestCase):
         with redirect_stdout(status):
             al.main(["status"])
         self.assertIn("Ready to ship: #1", status.getvalue())
+        with self.assertRaises(SystemExit):  # a finished run is not stopped again
+            al.main(["stop"])
+        raw = io.StringIO()
+        with redirect_stdout(raw):
+            al.main(["status", "--json"])
+        self.assertEqual(json.loads(raw.getvalue())["liveness"], "finished")
         moved = io.StringIO()
         with redirect_stdout(moved):
             al.main(["move", "1", "Done"])
         tickets = json.loads((self.clone / ".git" / "agent-loop" / "tickets.json").read_text())
         self.assertEqual(tickets[0]["status"], "Done")
+
+    def test_the_stop_command_ends_the_run_and_resume_continues(self):
+        import adapters
+        fake = FakeAdapter()
+        alive = threading.Event()
+
+        def adapter(**kw):
+            if Path(kw["log_path"]).name.startswith("1.implement"):
+                def ready():
+                    for _ in range(150):
+                        if adapters.live.count():
+                            alive.set()
+                            return
+                        time.sleep(0.02)
+                threading.Thread(target=ready, daemon=True).start()
+                adapters.run(["sleep", "30"], self.tmp, 60, Path(kw["log_path"]))
+            return fake(**kw)
+
+        self.adapters.run_agent = adapter
+        prev = runner.arm_stop_signal()  # the run is on another thread, so it cannot arm this itself
+        errors: list = []
+
+        def go():
+            try:
+                with redirect_stdout(io.StringIO()):
+                    al.main(["run", "1"])
+            except BaseException as e:  # noqa: BLE001
+                errors.append(e)
+
+        thread = threading.Thread(target=go)
+        thread.start()
+        try:
+            self.assertTrue(alive.wait(10), "the implementer never started")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                al.main(["stop"])
+            self.assertIn('"stopping": "all"', out.getvalue())
+            thread.join(10)
+        finally:
+            if prev is not None:
+                signal.signal(signal.SIGUSR1, prev)
+        self.assertFalse(thread.is_alive(), "the run did not stop")
+        self.assertEqual(errors, [])
+        runs = self.clone / ".git" / "agent-loop" / "runs"
+        run_dir = max(runs.iterdir(), key=lambda p: (p / "run.json").stat().st_mtime)
+        state = json.loads((run_dir / "run.json").read_text())
+        self.assertIsNone(state.get("finished"))
+        self.assertEqual(state["tickets"]["1"]["status"], "stopped")
+        self.assertFalse((run_dir / "1.implement.json").is_file())
+        self.adapters.run_agent = FakeAdapter()
+        resumed = io.StringIO()
+        with redirect_stdout(resumed):
+            al.main(["run", "--resume", run_dir.name])
+        printed = resumed.getvalue()
+        done = json.loads(printed[printed.index('{\n  "run"'):])
+        self.assertEqual([r["ref"] for r in done["ready"]], ["#1"])
 
 
 def git(*args):
@@ -359,11 +655,12 @@ class GitAdapter:
 
     def __init__(self, files=None, edits=None, stuck=(), stop=None, resolve=None):
         self.files, self.edits, self.stuck, self.stop, self.resolve = files or {}, edits or {}, stuck, stop, resolve or {}
-        self.calls, self.saw = [], {}
+        self.calls, self.saw, self.why = [], {}, {}
 
     def __call__(self, *, tool, prompt, schema, cwd, mode, log_path, **_):
         tid, label = Path(log_path).name.split(".")[:2]
         self.calls.append((tid, label))
+        self.why[(tid, label)] = json.loads((Path(log_path).parent / "run.json").read_text())["tickets"][tid].get("why")
         if (tid, label) == self.stop:
             raise Stop()
         if label.startswith("plan"):
@@ -384,7 +681,7 @@ class GitAdapter:
             return {"summary": "combined", "checks": [], "stuck": None, "responses": []}
         if label.startswith("review"):
             return {"findings": []}
-        if label == "handoff":
+        if label.startswith("handoff"):
             return {"summary": f"Did {tid}.", "decisions": [], "followUps": [], "openFindings": [],
                     "commitMessage": f"feat: ticket {tid}", "prTitle": f"Ticket {tid}", "prChanges": []}
         raise AssertionError(label)
@@ -462,6 +759,7 @@ class StackingRunTest(unittest.TestCase):
             self.assertEqual(self.rev(branch + "^"), self.rev("feat/1-one"))
             self.assertIn("t1.py", fake.saw[tid])                   # it was built on #1's code
             self.assertIn((tid, "plan2"), fake.calls)               # and planned there
+            self.assertEqual(fake.why[(tid, "plan2")], "")          # its "waits for #1" ended when it moved on
             self.assertLess(fake.calls.index(("1", "handoff")), fake.calls.index((tid, "implement")))
             note = self.note(tid)
             self.assertEqual((note["status"], note["base"], note["commit"]), ("ready", "feat/1-one", self.rev(branch)))
@@ -489,6 +787,42 @@ class StackingRunTest(unittest.TestCase):
         self.run_cli(GitAdapter(stop=("x", "x")), "--resume", summary["run"])
         self.assertIn("during the sprint", self.note(moved)["resolved"])
 
+    def test_a_ticket_that_overlaps_twice_waits_twice_and_chains(self):
+        """#3 overlaps #1; #2 waits for #1 by the tracker. Moved onto #1, one of them then overlaps
+        the other, which is running by now, so it waits again and ends on top of it."""
+        fake = GitAdapter(files={"1": ["a.py"], "2": ["a.py"], "3": ["a.py"]})
+        summary = self.run_cli(fake)
+        bases = {r["ref"]: r["base"] for r in summary["ready"]}
+        self.assertEqual(sorted(bases), ["#1", "#2", "#3"])
+        self.assertEqual(bases["#1"], "origin/main")
+        first, last = sorted(("#2", "#3"), key=lambda r: bases[r] != "feat/1-one")
+        self.assertEqual(bases[first], "feat/1-one")
+        self.assertEqual(bases[last], {"#2": "feat/2-two", "#3": "feat/3-three"}[first])   # on top of the other waiter
+        self.assertIn((last[1:], "plan3"), fake.calls)                                       # planned again after each move
+        self.assertEqual(summary["deferred"], [])
+        log = (self.state / "runs" / summary["run"] / "log.txt").read_text()
+        self.assertIn(f"{last}: overlaps {first}", log)
+
+    def test_max_parallel_starts_later_tickets_in_turn(self):
+        self.configure([{"id": 1, "name": "One", "status": "Todo"}, {"id": 3, "name": "Three", "status": "Todo"},
+                        {"id": 4, "name": "Four", "status": "Todo"}], maxParallel=1)
+        summary = self.run_cli(GitAdapter())
+        self.assertEqual({r["ref"]: r["base"] for r in summary["ready"]},
+                         {"#1": "origin/main", "#3": "origin/main", "#4": "origin/main"})  # waiting for a slot needs no stacking
+        self.assertEqual(summary["deferred"], [])
+
+    def test_work_on_separate_branches_needs_you(self):
+        orig = al.stack_ticket
+        al.stack_ticket = lambda *a, **k: {"ok": False, "reason": "the work is on separate branches"}
+        try:
+            fake = GitAdapter()
+            summary = self.run_cli(fake, "1", "2")
+        finally:
+            al.stack_ticket = orig
+        self.assertEqual([r["ref"] for r in summary["ready"]], ["#1"])
+        self.assertEqual(summary["needsHuman"][0]["question"], "cannot build on #1: the work is on separate branches")
+        self.assertNotIn(("2", "implement"), fake.calls)
+
     def test_resume_after_a_stop_in_the_middle(self):
         with self.assertRaises(Stop), redirect_stdout(io.StringIO()):
             self.adapters.run_agent = GitAdapter(stop=("2", "implement"))
@@ -496,6 +830,19 @@ class StackingRunTest(unittest.TestCase):
         run_id = sorted(p.name for p in (self.state / "runs").iterdir())[-1]
         one = self.rev("feat/1-one")
         self.assertEqual(self.rev("feat/2-two"), one)               # moved onto #1, nothing built yet
+        run_dir = self.state / "runs" / run_id
+        state = json.loads((run_dir / "run.json").read_text())
+        dead = subprocess.Popen([sys.executable, "-c", ""])
+        dead.wait()
+        (run_dir / "run.json").write_text(json.dumps({**state, "pid": dead.pid}))  # the runner was killed
+        stale = time.time() - 60
+        os.utime(run_dir / "heartbeat.json", (stale, stale))
+        for argv, check in ((["status", "--json"], lambda out: json.loads(out)["liveness"] == "stopped"),
+                            (["status"], lambda out: f"run --resume {run_id} --detach" in out)):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                al.main(argv)
+            self.assertTrue(check(out.getvalue()), out.getvalue())
         fake = GitAdapter()
         summary = self.run_cli(fake, "--resume", run_id)
         self.assertEqual([(r["ref"], r["base"]) for r in summary["ready"]], [("#1", "origin/main"), ("#2", "feat/1-one")])

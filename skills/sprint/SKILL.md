@@ -1,19 +1,20 @@
 ---
 name: sprint
-description: Plan, implement, review and fix every ready ticket on the board in parallel, one agent chain per ticket in its own worktree, ending with a reviewed change (committed locally by default) and a handoff note per ticket. Runs in the background; check it with the agent-loop status skill.
-argument-hint: "[ticket ids...] [--plan]"
+description: Plan, implement, review and fix every ready ticket on the board (or the ones named) in parallel, one agent chain per ticket in its own worktree, ending with a reviewed change (committed locally by default) and a handoff note per ticket. Runs in the background. `/agent-loop:sprint status [run]` reports on a run.
+argument-hint: "[ticket ids...] [--plan] | status [run id]"
 disable-model-invocation: true
 ---
 
-# Run the sprint loop
+# The sprint loop
 
-When the user asks for this skill, start the loop. The loop stops at reviewed changes. With
-`commitAtHandoff` on (the default), it commits each ready ticket locally on its branch; otherwise
-the change stays staged. It never pushes or opens a PR. The ship skill does that, after the user
-approves.
+The loop stops at reviewed changes. With `commitAtHandoff` on (the default), it commits each
+ready ticket locally on its branch; otherwise the change stays staged. It never pushes or opens a
+PR. The ship skill does that, after the user approves.
 
 The CLI is `scripts/agentloop.py` in this plugin, two directories above this file:
 `AL="python3 <plugin root>/scripts/agentloop.py"`.
+
+If the user's argument is `status` (with or without a run id), skip to **Report on a run**.
 
 ## 1. Select the tickets
 
@@ -26,72 +27,65 @@ ticket with the status `ready`. In one line, tell the user which tickets will ru
 not, and why (blocked, already in progress). Then continue. Do not wait. If no ticket is ready,
 say so and stop.
 
+A ticket the user named that the CLI reports as `blocked` still runs: say in one line what it
+waits on, and add `--force` below.
+
 ## 2. Start the run
 
-**In Claude Code (you have the Workflow tool),** run the loop as a Workflow. Claude Code then
-shows its own progress view: the phases, each agent, and keys to look inside and to stop or pause.
-
-1. Prepare the tickets and the run folder:
-
-   ```bash
-   $AL wf start <ids...> > <scratch>/wf-args.json        # add --plan if the user asked for --plan
-   ```
-
-   It writes skipped tickets to stderr. Report them. It also writes `<runDir>/workflow.js`: the
-   workflow with this run's arguments already inside. Read only `run`, `runDir` and `script`
-   from the output (for example `python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); print(a["run"], a["runDir"], a["script"])' <scratch>/wf-args.json`).
-   Do not read the whole file into the conversation.
-2. Start the workflow from that script, with no `args`:
-
-   ```
-   Workflow({ scriptPath: "<script>" })
-   ```
-
-   Never paste the arguments into the call, and never start the `agent-loop:sprint-loop`
-   workflow by name: the script already holds the run data, and a hand-copied 100 KB JSON
-   object arrives broken. Asking for this skill is the user's approval to run it.
-
-   The tool returns at once with a `Run ID` and a `Transcript dir`. Record them, so the
-   agent-loop panel can show what each agent does while the run continues:
-
-   ```bash
-   $AL wf attach <run> --wf <Run ID> --transcripts <Transcript dir>
-   ```
-
-   If the workflow fails within seconds, read its error, then launch the same `script` again.
-   Do not run `wf start` again: each call prepares a new run, and the unused ones stay behind.
-3. When the workflow returns, write its result to `<runDir>/summary.json` and run
-   `$AL wf finish <run>`. The status skill, `findings` and the panel then see the run.
-
-**Without the Workflow tool (Codex, Cursor),** run the loop in the background:
-
 ```bash
-$AL run <ids...> --detach            # add --plan if the user asked for --plan
+$AL run <ids...> --detach            # add --plan if the user asked for --plan, --force for a named blocked ticket
 ```
 
 The command prepares a worktree for each ticket, runs the setup commands and refreshes the brief.
 Then it starts the loop in the background and prints `{run, pid, log, tickets}`. It writes
-skipped tickets to stderr. Report them. A run can take from a few minutes to one hour. Do not wait
-for it in this turn. Tell the user the run id and that the status skill shows the progress.
+skipped tickets to stderr: report them. Asking for this skill is the user's approval to run it.
 
-## 3. When the run is complete
+A run takes from a few minutes to an hour. Do not wait for it in this turn. Tell the user the run
+id and that `/agent-loop:sprint status` reports on it. In Claude Code, the agent-loop pane opens by
+itself within a few seconds to show its progress (in a narrow terminal it waits for more room), and
+`/agent-loop-panel` opens it again.
 
-Report from `$AL status <run>` (or `--json`):
+## Report on a run
 
-- **Ready to ship:** ref, name, commit message, number of fix rounds.
-- **Needs you:** ref, and the exact question or blocker.
+```bash
+$AL status [run id]          # the latest run if you give no id; --json for all the data
+```
+
+The report starts with the run's `liveness`: `running`, `quiet`, `stopped` or `finished`.
+
+**While the run continues:** the stage of each ticket and how long it has run. The last lines of
+the log show this. `quiet` means the runner is alive but nothing has written to `run.json` or a
+log for 10 minutes or more: an agent may be hung, so check the newest stage log in the run folder.
+
+**When `finished` has a value,** report:
+
+- **Ready to ship:** ref, name, commit message, number of fix rounds. High-risk tickets first.
+- **Needs you:** ref, and the exact question or blocker. The handoff note (`handoffs/<id>.md` in
+  the state folder) and the stage logs in the run folder say what happened. When the user fixes
+  the ticket by hand in its worktree, `$AL mark <id> ready` hands it to ship.
 - **Deferred:** ref and the reason. These tickets run in a later sprint. With `commitAtHandoff`
-  on (the default), a ticket that overlaps the files of a different ticket, waits for one, or is
-  over `maxParallel` is not deferred: it waits in the same run and builds on the finished
-  ticket's commit. It is deferred only when the ticket it waits on did not finish ready. With
-  `commitAtHandoff` off, an overlap or a ticket over `maxParallel` is deferred.
+  on, a ticket that overlaps another, waits for one, or is over `maxParallel` is not deferred: it
+  waits in the same run and builds on the finished ticket's commit. It is deferred only when the
+  ticket it waits on did not finish ready. With `commitAtHandoff` off, an overlap or a ticket over
+  `maxParallel` is deferred.
 
-Then refer the user to the ship skill for the ready tickets.
+For a run of one ticket, also give the plan's summary in one line (`plans/<id>.md` in the state
+folder), so the user sees the approach the code took.
 
-After a `--plan` run, show the summary and the files of each plan (`summary.plans`). Ask if the
-user wants to continue. If yes:
+Then run `$AL findings`. If a finding occurs on more than one ticket, tell the user what it is and
+where to fix it at the source: a `REVIEW.md` line, an `AGENTS.md` rule, a lint rule or the ticket
+template. A fix at the source saves a review round on each future ticket.
 
-- **Workflow:** run `$AL wf build <run>`. It rewrites the run's `workflow.js` with `planOnly`
-  off. Then start `Workflow({ scriptPath: "<script>", resumeFromRunId: "<the first workflow's Run ID>" })`.
-  It reuses the plans and starts the implementation.
-- **Runner:** run `$AL run --resume <run> --build --detach`.
+Refer the user to the ship skill for the ready tickets.
+
+**After a `--plan` run,** show the summary and the files of each plan (`summary.plans`). Ask if
+the user wants to continue. If yes, run `$AL run --resume <run> --build --detach`: it reuses the
+plans and starts the implementation.
+
+**If a run stopped** before it finished (`liveness: stopped`: its heartbeat is stale and its
+runner no longer runs), continue it with `$AL run --resume <run> --detach`. It reuses the agent
+results it already has.
+
+**To stop a run,** run `$AL stop [run]`. To stop one ticket and let the others finish, run
+`$AL stop [run] --ticket <id>`. The runner ends those agents, marks the tickets stopped, and
+leaves the run resumable. Resume it the same way.

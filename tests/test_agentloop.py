@@ -175,7 +175,10 @@ class TrelloBareLayoutTest(Base):
 
     def test_hook_output_and_silence_outside_project(self):
         out = json.loads(self.run_cli("brief", "--hook"))
-        self.assertIn("Project brief: proj", out["hookSpecificOutput"]["additionalContext"])
+        context = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Project brief: proj", context)
+        self.assertIn("agentloop.py status`", context)   # how to answer "how is the run going?" with no skill
+        self.assertIn("agentloop.py brief`", context)    # and how to refresh the brief
         os.chdir(self.tmp)
         self.assertEqual(self.run_cli("brief", "--hook"), "")
 
@@ -185,7 +188,7 @@ class TrelloBareLayoutTest(Base):
         self.assertIn("Board unavailable: export TRELLO_KEY and TRELLO_TOKEN", text)
         self.assertIn("#40 Store run files", text)
 
-    def test_prepare_creates_worktree_and_prints_workflow_args(self):
+    def test_prepare_creates_worktree_and_prints_the_run_settings(self):
         out = json.loads(self.run_cli("prepare", "901", "#902"))
         [t] = out["tickets"]
         self.assertTrue(t["created"])
