@@ -10,9 +10,24 @@ export type Step = {
   marks?: { done: number; total: number } // a review round: its reviewers and verifiers
   note?: string // whom a wait was for
   result?: string // what a finished plan or review round came to: "5 files", "1 major, 8 minor"
+  reason?: string // why a failed step failed, from the runner's log
+  tokens?: number // what its finished agents reported, summed
+  costUsd?: number
 }
 
-export type RunningAgent = { label: string; startMs: number }
+// An agent call that has started and not answered. What it does comes from its streamed log;
+// a tool that streams nothing readable leaves only the label, the tool and the time.
+export type RunningAgent = {
+  label: string
+  startMs: number
+  tool?: string
+  model?: string
+  action?: string // its latest tool call
+  contextTokens?: number
+  contextPct?: number // contextTokens of the model's window, when the window is known
+}
+
+export type Usage = { tokens: number; costUsd: number | null; agents: number } // only reported numbers
 
 export type TicketRow = {
   id: string
@@ -47,6 +62,7 @@ export type Snapshot = {
   progress: { done: number; total: number } // phases passed over all tickets
   counts: { ready: number; needsHuman: number; deferred: number }
   tickets: TicketRow[]
+  usage: Usage // the finished agents of the run, summed
   log: string[]
 }
 

@@ -46,6 +46,12 @@ One engine and four skills. Released together with the reworked panel.
   says how many files it touches. A running agent shows how
   long it has run; a waiting ticket, whom it waits for and since when; a failed agent call no
   longer shows as running.
+- **The panel shows what each agent is doing.** Under each ticket, one row per running agent: its
+  tool and model, how long it has run, its latest tool call (`Bash pytest -k runs`, `Edit
+  runs.ts`) and how full its context is, read from the tail of its streamed log. Claude, Codex and
+  Cursor streams are understood; an agent whose stream says nothing readable still shows its tool
+  and time. The run header totals the tokens and cost the finished agents reported, each step of
+  the strip shows its own, and a failed step says why (for example a handoff that failed twice).
 
 ### Fixed
 

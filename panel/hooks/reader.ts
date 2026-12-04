@@ -1,6 +1,8 @@
 import type { EngineInterface } from 'claude-code'
 
-import type { Liveness, Phase, PhaseCount, RunningAgent, Snapshot, Step, TicketRow } from '../types'
+import type { Liveness, Phase, PhaseCount, RunningAgent, Snapshot, Step, TicketRow, Usage } from '../types'
+
+import { events, parse, toolOf, windowOf } from './activity'
 
 // The run reader: the only code that knows the run folder. The runner writes
 // <state>/runs/<id>/run.json, heartbeat.json every few seconds while it is alive, log.txt, and per
@@ -12,6 +14,8 @@ export const PHASES: readonly Phase[] = ['Plan', 'Build', 'Review', 'Handoff']
 const STALE_MS = 3 * 5 * 1000
 export const QUIET_MS = 10 * 60 * 1000
 const DIFF_EVERY_MS = 10 * 1000
+const TAIL_BYTES = 64 * 1024 // of a running agent's log: enough for its last few events
+const LONG_TAIL_BYTES = 512 * 1024 // when one huge event (a big file read) fills the short tail
 
 type RunJson = {
   id?: string
@@ -35,7 +39,24 @@ const cache: {
   parsed?: Parsed
   diffs: Map<string, { at: number; value: string }>
   results: Map<string, { mtimeMs: number; summary: string }> // finished plan and review-round files, summed up
-} = { diffs: new Map(), results: new Map() }
+  usage: Map<string, { mtimeMs: number; usage: Reported | null }> // what each finished agent reported
+  tools: Map<string, string | undefined> // each agent log's tool, from its header
+  tails: Map<string, { size: number; activity: Omit<RunningAgent, 'label' | 'startMs'> }>
+} = { diffs: new Map(), results: new Map(), usage: new Map(), tools: new Map(), tails: new Map() }
+
+// The `usage` the runner saves on an agent's result file (adapters.usage_of): reported numbers only.
+type Reported = {
+  tool?: string
+  model?: string
+  inputTokens?: number
+  outputTokens?: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  costUsd?: number
+  contextWindow?: number
+}
+
+const tokensOf = (u: Reported) => (u.inputTokens ?? 0) + (u.outputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0)
 
 export function forget() {
   cache.stateDir = undefined
@@ -43,6 +64,63 @@ export function forget() {
   cache.parsed = undefined
   cache.diffs.clear()
   cache.results.clear()
+  cache.usage.clear()
+  cache.tools.clear()
+  cache.tails.clear()
+}
+
+// An agent result file: <ticket>.<label>.json, not a round, checks or the run's own files.
+const isResult = (name: string) => /^[^.]+\.[^.]+\.json$/.test(name) && !/\.(round\d+|checks)\.json$/.test(name)
+
+async function reported($: EngineInterface, dir: string, entry: Entry): Promise<Reported | null> {
+  const known = cache.usage.get(entry.name)
+  if (known && known.mtimeMs === entry.mtimeMs) return known.usage
+  let usage: Reported | null = null
+  try {
+    const u = JSON.parse(await $.fs.read(`${dir}/${entry.name}`))?.usage
+    if (u && typeof u === 'object') usage = u
+  } catch {
+    usage = null
+  }
+  cache.usage.set(entry.name, { mtimeMs: entry.mtimeMs, usage })
+  return usage
+}
+
+// What a running agent is doing: its log's tool (from the header, read once) and the tail's events.
+// Only the tail is read, and again only when the log has grown.
+async function activity($: EngineInterface, dir: string, entry: Entry, learned: Map<string, number>) {
+  const known = cache.tails.get(entry.name)
+  if (known && known.size === entry.size) return known.activity
+  if (cache.tools.get(entry.name) === undefined) {
+    // read again until the header is there: a log just created may still be empty
+    const head = await $.fs.read(`${dir}/${entry.name}`, { offset: 0, length: 512 }).catch(() => '')
+    cache.tools.set(entry.name, toolOf(String(head)))
+  }
+  const tool = cache.tools.get(entry.name)
+  let evs: Record<string, any>[] = []
+  for (const bytes of [TAIL_BYTES, LONG_TAIL_BYTES]) {
+    const offset = Math.max(0, entry.size - bytes)
+    const text = await $.fs.read(`${dir}/${entry.name}`, { offset, length: entry.size - offset }).catch(() => '')
+    evs = events(String(text), offset > 0)
+    if (evs.length || offset === 0) break
+  }
+  const got = parse(tool, evs)
+  const window = got.contextWindow ?? windowOf(got.model, learned)
+  const result: Omit<RunningAgent, 'label' | 'startMs'> = {
+    ...(tool ? { tool } : {}),
+    ...(got.model ? { model: got.model } : {}),
+    ...(got.action ? { action: got.action } : {}),
+    ...(got.contextTokens !== undefined ? { contextTokens: got.contextTokens } : {}),
+    ...(got.contextTokens !== undefined && window ? { contextPct: Math.min(100, Math.round((got.contextTokens / window) * 100)) } : {}),
+  }
+  cache.tails.set(entry.name, { size: entry.size, activity: result })
+  return result
+}
+
+// The tool the run gave a stage, for an agent whose log says nothing yet.
+function stageTool(label: string, agents: Record<string, string | null> | undefined): string | undefined {
+  const stage = /^plan/.test(label) ? 'plan' : /^(review|verify)/.test(label) ? 'review' : /^fix/.test(label) ? 'fix' : /^handoff/.test(label) ? 'handoff' : label === 'implement' ? 'implement' : ''
+  return (stage && agents?.[stage]) || agents?.default || undefined
 }
 
 const PICK_EVERY_MS = 5000 // how often to look for a newer run than the one shown
@@ -132,27 +210,35 @@ function timeline(
   stage: string,
   entries: Map<string, Entry>,
   log: string[],
-  failed: Set<string>,
+  failed: Map<string, string>, // "<ref> <label>" -> why, from the log
   lastChange: number,
   isOver: boolean, // the ticket or the run has ended: nothing of it still runs
   summaries: Map<string, string>,
+  usage: Map<string, Reported>, // result file name -> what the agent reported
 ): { steps: Step[]; running: RunningAgent[] } {
-  const groups = new Map<string, { name: string; start: number; end: number; done: number; total: number; failed: number }>()
+  type Group = { name: string; start: number; end: number; done: number; total: number; failed: number; reason?: string; tokens: number; cost: number; costs: number }
+  const groups = new Map<string, Group>()
   const running: RunningAgent[] = []
   for (const [name, entry] of entries) {
     if (!name.startsWith(`${id}.`) || !name.endsWith('.prompt.md')) continue
     const label = name.slice(id.length + 1, -'.prompt.md'.length)
     const result = entries.get(`${id}.${label}.json`)
     const { key, name: stepName } = stepOf(label)
-    const g = groups.get(key) ?? { name: stepName, start: entry.mtimeMs, end: 0, done: 0, total: 0, failed: 0 }
+    const g = groups.get(key) ?? { name: stepName, start: entry.mtimeMs, end: 0, done: 0, total: 0, failed: 0, tokens: 0, cost: 0, costs: 0 }
     g.start = Math.min(g.start, entry.mtimeMs)
     g.total++
     if (result) {
       g.done++
       g.end = Math.max(g.end, result.mtimeMs)
+      const u = usage.get(result.name)
+      if (u) {
+        g.tokens += tokensOf(u)
+        if (typeof u.costUsd === 'number') (g.cost += u.costUsd), g.costs++
+      }
     } else if (isOver || failed.has(`${ref} ${label}`)) {
       g.failed++
       g.end = Math.max(g.end, entry.mtimeMs)
+      g.reason ??= failed.get(`${ref} ${label}`)
     } else {
       running.push({ label, startMs: entry.mtimeMs })
     }
@@ -171,6 +257,9 @@ function timeline(
       endMs: isOpen ? null : g.end,
       ...(key.startsWith('review') ? { marks: { done: g.done, total: g.total } } : {}),
       ...(result ? { result } : {}),
+      ...(state === 'failed' && g.reason ? { reason: g.reason } : {}),
+      ...(g.tokens ? { tokens: g.tokens } : {}),
+      ...(g.costs ? { costUsd: g.cost } : {}),
     }
   })
 
@@ -250,11 +339,27 @@ export async function load($: EngineInterface): Promise<Snapshot | null> {
   else if ((beat === undefined || now - beat > STALE_MS) && now - startedMs > STALE_MS && !(await pidAlive($, run.pid))) liveness = 'stopped'
   else liveness = now - lastChange >= QUIET_MS ? 'quiet' : 'running'
 
-  // An agent call that failed leaves a prompt without a result: the log says so.
-  const failed = new Set<string>()
+  // An agent call that failed leaves a prompt without a result: the log says so, and why.
+  const failed = new Map<string, string>()
   for (const line of log) {
-    const m = /^\S+ (\S+) (\S+) failed: /.exec(line)
-    if (m) failed.add(`${m[1]} ${m[2]}`)
+    const m = /^\S+ (\S+) (\S+) failed: (.*)$/.exec(line)
+    if (m) failed.set(`${m[1]} ${m[2]}`, m[3] ?? '')
+  }
+
+  // What the finished agents reported: per result file, the run's totals, and the context windows
+  // they name, for the bars of running agents on the same model.
+  const usage = new Map<string, Reported>()
+  const learned = new Map<string, number>()
+  const total: Usage = { tokens: 0, costUsd: null, agents: 0 }
+  for (const entry of entries.values()) {
+    if (!isResult(entry.name)) continue
+    const u = await reported($, dir, entry)
+    if (!u) continue
+    usage.set(entry.name, u)
+    total.tokens += tokensOf(u)
+    total.agents++
+    if (typeof u.costUsd === 'number') total.costUsd = (total.costUsd ?? 0) + u.costUsd
+    if (u.model && typeof u.contextWindow === 'number') learned.set(u.model, u.contextWindow)
   }
   const order = (run.prepared ?? []).map(t => t.id)
   const ids = [...order, ...Object.keys(run.tickets ?? {}).filter(id => !order.includes(id))]
@@ -272,7 +377,14 @@ export async function load($: EngineInterface): Promise<Snapshot | null> {
     const ref = refs.get(id) as string
     const phase = phaseOf(stage)
     const isOver = phase === 'Done' || liveness === 'finished' || liveness === 'stopped'
-    const { steps, running } = timeline(id, ref, stage, entries, log, failed, lastChange, isOver, summaries)
+    const { steps, running: started } = timeline(id, ref, stage, entries, log, failed, lastChange, isOver, summaries, usage)
+    const running: RunningAgent[] = []
+    for (const agent of started) {
+      const logEntry = entries.get(`${id}.${agent.label}.log`)
+      const seen = logEntry ? await activity($, dir, logEntry, learned) : {}
+      const tool = seen.tool ?? stageTool(agent.label, run.agents)
+      running.push({ ...agent, ...seen, ...(tool ? { tool } : {}) })
+    }
     const worktree = run.prepared?.find(p => p.id === id)?.worktree
     tickets.push({
       id,
@@ -322,6 +434,7 @@ export async function load($: EngineInterface): Promise<Snapshot | null> {
     progress,
     counts,
     tickets,
+    usage: total,
     log: log.slice(-4).map(line => line.replace(/^\d{4}-\d\d-\d\dT/, '')),
   }
 }

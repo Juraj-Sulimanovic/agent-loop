@@ -1,6 +1,6 @@
 import type { ElementTable } from 'claude-code'
 
-import type { Liveness, Snapshot, Step, TicketRow } from '../types'
+import type { Liveness, RunningAgent, Snapshot, Step, TicketRow, Usage } from '../types'
 
 // The views: pure functions of the snapshot. No reads here.
 
@@ -21,6 +21,28 @@ export function elapsed(s: Snapshot): string {
   const m = Math.floor(sec / 60)
   if (m >= 60) return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m`
   return sec < 60 ? `${sec}s` : `${m}m${String(sec % 60).padStart(2, '0')}s`
+}
+
+// 840, 41k, 1.2M
+export function tokens(n: number): string {
+  if (n < 1000) return String(n)
+  if (n < 1_000_000) return `${Math.round(n / 1000)}k`
+  return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+}
+
+export const cost = (usd: number) => (usd > 0 && usd < 0.01 ? '<$0.01' : `$${usd.toFixed(2)}`)
+
+// The run's reported spend: "1.2M tok · $3.41". Empty before any agent reported.
+export function spend(u: Usage): string {
+  if (!u.agents) return ''
+  return [`${tokens(u.tokens)} tok`, u.costUsd !== null ? cost(u.costUsd) : ''].filter(Boolean).join(' · ')
+}
+
+// A small bar of how full an agent's context is: "▓▓▓░░ 61%".
+export function contextBar(pct: number): string {
+  const cells = 5
+  const full = Math.max(0, Math.min(cells, Math.round((pct / 100) * cells)))
+  return `${'▓'.repeat(full)}${'░'.repeat(cells - full)} ${pct}%`
 }
 
 const clock = (ms: number) => {
@@ -65,9 +87,21 @@ export function strip(t: TicketRow, s: Snapshot): string {
       const end = step.endMs ?? s.nowMs
       const marks = step.marks ? ` ${'●'.repeat(step.marks.done)}${'○'.repeat(step.marks.total - step.marks.done)}` : ''
       const name = step.note ? `${step.name} for ${step.note}` : step.name
-      return `${glyph[step.state]} ${name}${marks} ${short(end - step.startMs)}${step.result ? ` (${step.result})` : ''}`
+      const about = [
+        step.state === 'failed' ? step.reason : step.result,
+        step.tokens ? `${tokens(step.tokens)} tok` : '',
+        step.costUsd !== undefined ? cost(step.costUsd) : '',
+      ].filter(Boolean)
+      return `${glyph[step.state]} ${name}${marks} ${short(end - step.startMs)}${about.length ? ` (${about.join(' · ')})` : ''}`
     })
     .join(' → ')
+}
+
+// One running agent under its ticket: label, tool and model, how long, what it does, its context.
+export function agentLine(a: RunningAgent, s: Snapshot): string {
+  const who = [a.tool, a.model].filter(Boolean).join(' ')
+  const ctx = a.contextPct !== undefined ? `ctx ${contextBar(a.contextPct)}` : a.contextTokens !== undefined ? `ctx ${tokens(a.contextTokens)}` : ''
+  return [a.label, who, short(s.nowMs - a.startMs), a.action ?? '', ctx].filter(Boolean).join(' · ')
 }
 
 function ticketLine(el: ElementTable, t: TicketRow, s: Snapshot) {
@@ -110,7 +144,7 @@ export function pane(el: ElementTable, s: Snapshot) {
       <Text wrap="truncate-end">
         <Text bold>run {s.runId}</Text>
         <Text color={livenessColor[s.liveness]}> · {livenessLabel(s)}</Text>
-        <Text dimColor> · {elapsed(s)}{s.tools ? ` · ${s.tools}` : ''}</Text>
+        <Text dimColor> · {elapsed(s)}{spend(s.usage) ? ` · ${spend(s.usage)}` : ''}{s.tools ? ` · ${s.tools}` : ''}</Text>
       </Text>
       <Progress label="Run" value={s.progress.done} max={s.progress.total || 1} valueText={`${s.progress.done}/${s.progress.total} steps`} />
       <Box flexDirection="row" marginTop={1}>
@@ -140,6 +174,13 @@ export function pane(el: ElementTable, s: Snapshot) {
                   {strip(t, s)}
                 </Text>
               )}
+              {t.running.map((a, i) => (
+                <Text wrap="truncate-end">
+                  <Text dimColor>{i === t.running.length - 1 ? '    └ ' : '    ├ '}</Text>
+                  <Text color="suggestion">● </Text>
+                  <Text>{agentLine(a, s)}</Text>
+                </Text>
+              ))}
             </Box>
           ))}
         </Box>

@@ -13,7 +13,7 @@ const IDLE_MS = 5000 // a finished or stopped run, or none, every five
 const BAND_AFTER_MS = 30 * 60 * 1000 // the band shows a finished or stopped run this long, then makes way
 
 // Change the tag when Snapshot changes shape: it declines what an earlier version stored.
-const snapshot = atom({ plugin: 'agent-loop-panel', key: 'snapshot' } as const, null, { shape: 'snapshot-5' })
+const snapshot = atom({ plugin: 'agent-loop-panel', key: 'snapshot' } as const, null, { shape: 'snapshot-6' })
 
 let lastLoad = 0
 let inFlight: Promise<void> | null = null // a slow refresh (git in many worktrees) must not overlap the next

@@ -17,7 +17,7 @@ const PANE = {
 const BAND = (maxRows: number) => ({
   plugin: 'agent-loop-panel',
   component: 'AbovePrompt',
-  props: { hasSurvey: false, isWorking: false, maxRows, bodyColumns: 160, scroll: { offset: 0, bodyRows: maxRows }, view: {} },
+  props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows, bodyColumns: 160, scroll: { offset: 0, bodyRows: maxRows }, view: {} },
 }) as const
 
 const STATE = '/repo/.git/agent-loop'
@@ -88,7 +88,9 @@ function runJson() {
   })
 }
 
-const entry = (name: string, mtimeMs: number, kind = 'file') => ({ name, kind, size: name === 'run.json' ? runJson().length : 1, mtimeMs, isLink: false })
+const sizeOf = (name: string) => (name === 'run.json' ? runJson().length : (fx.contents[name] ?? 'x').length)
+const entry = (name: string, mtimeMs: number, kind = 'file') => ({ name, kind, size: sizeOf(name), mtimeMs, isLink: false })
+let reads: { name: string; offset?: number; length?: number }[] = [] // what the panel read of the run folder
 
 // Returns the mocked clock: advancing it fires the panel's refresh timer.
 function project(on: any) {
@@ -116,7 +118,12 @@ function project(on: any) {
     if (e.path === `${RUN}/run.json`) return { value: runJson() }
     if (e.path === `${RUN}/log.txt`) return { value: fx.log.join('\n') + '\n' }
     const name = e.path.slice(RUN.length + 1)
-    if (name in fx.contents) return { value: fx.contents[name] }
+    reads.push({ name, offset: e.offset, length: e.length })
+    const all = fx.contents[name]
+    if (all !== undefined) {
+      const from = e.offset ?? 0
+      return { value: all.slice(from, e.length === undefined ? undefined : from + e.length) }
+    }
     return { deny: 'ENOENT' }
   })
   on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
@@ -125,6 +132,7 @@ function project(on: any) {
 
 async function start($: any, on: any, change?: (f: Fixture) => void) {
   fx = fixture()
+  reads = []
   change?.(fx)
   const clock = project(on)
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
@@ -305,7 +313,7 @@ test('a run that has just started is not stopped before its first heartbeat', as
 
 test('without a run the pane says so', async ($, on) => {
   on('session.root', () => ({ value: '/elsewhere' }))
-  on('process.run', () => ({ value: { exitCode: 128, stdout: '', stderr: 'not a git repository' } }))
+  on('process.run', () => ({ value: { exitCode: 128, stdout: '', stderr: 'not a git repository', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('fs.exists', () => ({ value: false }))
   on('clock.now', () => ({ value: START }))
   on('clock.every', () => ({ value: undefined }))
@@ -338,7 +346,7 @@ test('a short band keeps the header and counts the rest', async ($, on) => {
 
 test('without a run the band makes way', async ($, on) => {
   on('session.root', () => ({ value: '/elsewhere' }))
-  on('process.run', () => ({ value: { exitCode: 128, stdout: '', stderr: '' } }))
+  on('process.run', () => ({ value: { exitCode: 128, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('fs.exists', () => ({ value: false }))
   on('clock.every', () => ({ value: undefined }))
   on('clock.now', () => ({ value: START }))
@@ -353,4 +361,140 @@ test('without a run the band makes way', async ($, on) => {
   const band = await $.ui.mount({ ...BAND(8), surface: 'terminal' })
   expect((await band.find({ type: 'Text' }))?.text).toBe('engine band')
   await band.unmount()
+})
+
+// --- what each agent is doing (PNL-4) -------------------------------------------------------
+
+// An agent log as the runner writes it: the command, then one JSON event per line.
+const streamLog = (cmd: string, events: object[]) => `$ ${cmd}\n--- stdout\n${events.map(e => JSON.stringify(e)).join('\n')}\n`
+const claudeCall = (name: string, input: object, context: number) => ({
+  type: 'assistant',
+  message: {
+    model: 'claude-opus-5-5',
+    role: 'assistant',
+    content: [{ type: 'tool_use', id: 'toolu_0', name, input }],
+    usage: { input_tokens: 4, cache_creation_input_tokens: 20000, cache_read_input_tokens: context - 20004, output_tokens: 20 },
+  },
+})
+const CLAUDE_LOG = streamLog('claude -p --output-format stream-json --verbose --json-schema {…}', [
+  { type: 'system', subtype: 'init', model: 'claude-opus-5-5', tools: ['Bash', 'Read'] },
+  claudeCall('Read', { file_path: '/w/824/app/runs.ts' }, 21004),
+  { type: 'user', message: { role: 'user', content: [{ tool_use_id: 'toolu_0', type: 'tool_result', content: 'export function runs() {}' }] } },
+  claudeCall('Bash', { command: 'pytest -k runs -q', description: 'Run the runs tests' }, 620004),
+])
+
+test('a running claude agent shows its model, latest tool call and how full its context is', async ($, on) => {
+  await start($, on, f => {
+    f.files['824.review-spec.log'] = at('11:39:59')
+    f.contents['824.review-spec.log'] = CLAUDE_LOG
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /● review-spec · /)).toMatch(/review-spec · claude claude-opus-5-5 · 2s · Bash pytest -k runs -q · ctx ▓▓▓░░ 62%$/)
+  await ui.unmount()
+})
+
+test('a log caught empty, just created, is read again once the agent writes to it', async ($, on) => {
+  const clock = await start($, on, f => {
+    f.files['824.review-spec.log'] = at('11:39:59')
+    f.contents['824.review-spec.log'] = ''
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /● review-spec · /)).toMatch(/review-spec · codex · 2s$/) // nothing yet: the run's review tool
+  fx.contents['824.review-spec.log'] = CLAUDE_LOG
+  fx.files['824.review-spec.log'] = at('11:40:01')
+  await clock.advance(1000)
+  expect(await text(ui, /● review-spec · /)).toMatch(/review-spec · claude claude-opus-5-5 · 3s · Bash pytest -k runs -q/)
+  await ui.unmount()
+})
+
+test('an agent whose stream says nothing readable still shows its tool and time', async ($, on) => {
+  await start($, on, f => {
+    f.files['824.review-correctness.log'] = at('11:39:59')
+    f.contents['824.review-correctness.log'] = '$ codex exec -C /w/824 --json\n--- stdout\nWARNING: not an event\n{"half": \n'
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /● review-correctness · /)).toMatch(/review-correctness · codex · 2s$/) // from the log's header
+  expect(await text(ui, /● review-spec · /)).toMatch(/review-spec · codex · 2s$/) // no log yet: the run's review tool
+  await ui.unmount()
+})
+
+test('the header totals what the finished agents reported, and each step shows its own', async ($, on) => {
+  await start($, on, f => {
+    f.contents['824.plan.json'] = JSON.stringify({
+      files: ['runs.ts', 'api.ts', 'runs.test.ts'],
+      usage: { tool: 'claude', model: 'claude-opus-5-5', inputTokens: 1000, outputTokens: 1000, cacheReadTokens: 19000, costUsd: 0.05, contextWindow: 1000000 },
+    })
+    f.contents['824.implement.json'] = JSON.stringify({ usage: { tool: 'claude', inputTokens: 30000, outputTokens: 10000, costUsd: 0.25 } })
+    f.contents['825.implement.json'] = JSON.stringify({ usage: { tool: 'codex', inputTokens: 900, outputTokens: 100 } }) // codex reports no cost
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/7m28s · 62k tok · \$0\.30 · /)
+  const strip824 = await text(ui, /✔ plan 1m08s/)
+  expect(strip824).toMatch(/✔ plan 1m08s \(3 files · 21k tok · \$0\.05\)/)
+  expect(strip824).toMatch(/✔ implement 4m19s \(40k tok · \$0\.25\)/)
+  expect(await text(ui, /✔ implement 2m19s/)).toMatch(/\(1k tok\)$/)
+  await ui.unmount()
+})
+
+test('a handoff that failed twice shows why, and the ticket points at resume', async ($, on) => {
+  await start($, on, f => {
+    f.tickets['824'] = {
+      ...(f.tickets['824'] as object),
+      stage: 'done',
+      status: 'needs-human',
+      why: 'the handoff step failed twice; `agentloop.py run --resume 20261027-113232` tries only the handoff again',
+    }
+    Object.assign(f.files, {
+      '824.review-spec.json': at('11:39:59'),
+      '824.review-correctness.json': at('11:39:59'),
+      '824.handoff.prompt.md': at('11:40:00'),
+      '824.handoff2.prompt.md': at('11:40:00'),
+    })
+    f.log.push('2026-10-27T11:40:00 #824 handoff failed: claude exited 1: overloaded', '2026-10-27T11:40:00 #824 handoff2 failed: claude exited 1: overloaded')
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /✖ #824/)).toMatch(/failed twice; `agentloop.py run --resume 20261027-113232` tries only the handoff again/)
+  expect(await text(ui, /✖ handoff/)).toMatch(/✖ handoff 0s \(claude exited 1: overloaded\)/)
+  await ui.unmount()
+})
+
+test('a huge last event does not hide the agent: the panel reads a longer tail', async ($, on) => {
+  const big = { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'x'.repeat(70 * 1024) }] } }
+  await start($, on, f => {
+    f.files['824.review-spec.log'] = at('11:39:59')
+    f.contents['824.review-spec.log'] = CLAUDE_LOG + JSON.stringify(big) + '\n'
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /● review-spec · /)).toMatch(/Bash pytest -k runs -q/)
+  await ui.unmount()
+})
+
+test('ten tickets with thirty agents read only the tails of their logs, and only when they grow', async ($, on) => {
+  // 1 MB of events before the latest call: reading whole logs every second would be 30 MB a tick.
+  const filler = JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'y'.repeat(1000) }] } })
+  const long = `$ claude -p --output-format stream-json\n--- stdout\n${`${filler}\n`.repeat(1000)}${JSON.stringify(claudeCall('Edit', { file_path: '/w/a.ts' }, 100004))}\n`
+  const ids = Array.from({ length: 10 }, (_, i) => String(900 + i))
+  const lenses = ['spec', 'correctness', 'standards']
+  const clock = await start($, on, f => {
+    f.tickets = Object.fromEntries(ids.map(id => [id, { ref: `#${id}`, name: `Ticket ${id}`, stage: 'review-spec' }]))
+    f.files = { 'run.json': at('11:39:58'), 'log.txt': at('11:39:58') }
+    f.contents = {}
+    for (const id of ids) {
+      for (const lens of lenses) {
+        f.files[`${id}.review-${lens}.prompt.md`] = at('11:39:58')
+        f.files[`${id}.review-${lens}.log`] = at('11:39:59')
+        f.contents[`${id}.review-${lens}.log`] = long
+      }
+    }
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /● review-standards · /)).toMatch(/Edit \/w\/a\.ts · ctx ▓░░░░ 10%/)
+
+  const logReads = () => reads.filter(r => r.name.endsWith('.log'))
+  expect(logReads().length).toBeGreaterThan(0)
+  for (const r of logReads()) expect(r.length ?? Infinity).toBeLessThanOrEqual(64 * 1024)
+  const before = logReads().length
+  await clock.advance(1000) // nothing grew
+  expect(logReads().length).toBe(before)
+  await ui.unmount()
 })
