@@ -225,12 +225,16 @@ usage per finished agent, a liveness signal, and a stop command.
   state. The panel acts only by running the supersprint CLI (stop, resume, build, mark, run) or by
   sending a prompt to Claude (ship). It never edits run files.
 - The panel is split into deep modules behind small interfaces, so that each is tested alone:
-  - **Run reader**: given a state folder and a run id (or "newest"), returns a complete run snapshot
-    (tickets, phases, agents, usage, liveness). It is the only code that knows the run folder layout.
-    Pure apart from filesystem and process reads, all through the mod engine interface.
-  - **Activity parser**: given the tail of an agent's streamed log and its tool, returns the agent's
-    latest action, context fill and running usage. One parser per tool; unknown formats yield nothing
-    rather than failing.
+  - **Run reader**: given a state folder and a run id (or "newest"), returns the run's snapshot
+    (tickets, phases, agents, usage, liveness, and its wording). It builds none of it: it reads the
+    run model's `snapshot.json`, which the runner keeps in the run folder (`scripts/runmodel.py`), and
+    asks `supersprint.py snapshot <run>` when there is no file, the file has a shape the panel does not
+    know, or the runner is gone. A shape the panel does not know is declined, never misread: the last
+    good snapshot stays. For the drill-down and the factory screens it still reads the run folder
+    itself. All reads go through the mod engine interface.
+  - **Activity parser**: given an agent's streamed log and its tool, returns what the agent did and
+    said, for the agent drill-down. One parser per tool; unknown formats yield nothing rather than
+    failing. The run screen's agent rows come from the snapshot.
   - **Views**: Run, Ticket, Agent, Board, Runs, Ship and Help. Each takes the snapshot and the UI
     state and returns a tree. No reads inside views.
   - **Navigation state**: the current screen, the stack of opened items, the focused row per screen, the
@@ -238,17 +242,23 @@ usage per finished agent, a liveness signal, and a stop command.
   - **Actions**: a table of action id → label, hotkey, which screens and items it applies to, whether it
     needs confirmation, and the CLI call or prompt it runs. Views and the help overlay both read the
     table, so keys and help never drift apart.
-- The snapshot shape is versioned (the existing `shape` mechanism), bumped whenever it changes.
-- Note: the runner now also writes the run snapshot itself, to `snapshot.json` in the run folder
-  (`scripts/runmodel.py`, the same rules as the run reader, printed by `supersprint.py snapshot`).
-  The panel still reads the run folder with its own reader until it switches to that file.
+- The snapshot shape is versioned: `runmodel.SHAPE`, which the panel's reader names too
+  (`run-snapshot-1`). A change to the snapshot's keys or their meaning bumps both; a test fails when
+  they differ. The panel's session-state tags (the existing `shape` mechanism) change with it.
+- The views use the snapshot's own words (`livenessLabel`, `countsText`, `quietMinutes`, each step's
+  result and reason) rather than building them, so the panel, the CLI and every other view say the same.
 
 ### Refresh
 
 - The panel refreshes about once a second while a run is live, and every few seconds otherwise. Each
-  refresh compares file sizes and modification times first and re-reads only what changed, so a
-  one-second refresh stays cheap. The git diff size per ticket refreshes on a slower cadence (about
-  every 10 seconds), because it shells out.
+  refresh costs one stat of `snapshot.json`, and one read when its size or modification time changed.
+  Between the runner's writes (at least every 10 seconds while the run is live) the panel moves only
+  the snapshot's clock, so elapsed times keep counting every second.
+- A live snapshot nobody has written for longer than the stale threshold reads as stopped when the
+  runner's process is gone, by the same rule as `status` (a run just started is never stopped). Then
+  the panel asks `supersprint.py snapshot`, once per change of the file, and shows its answer; if the
+  CLI fails, it shows the file as stopped. A run without a usable file is asked about at most every
+  five seconds.
 - The band and the pane share one snapshot.
 
 ### Run folder contract (runner → panel)
@@ -313,12 +323,12 @@ These are the additions the runner makes. Existing files keep their meaning.
 ## Testing Decisions
 
 - A good test drives the panel the way a person does and checks what they see: mount the pane or band
-  with a fake project (a run folder as file contents, fake process results), press keys, and assert on
-  the drawn text. Tests do not reach into internal state or helper functions.
+  with a fake project (the run model's golden snapshot files, a run folder as file contents for the
+  drill-down, fake process results), press keys, and assert on the drawn text. Tests do not reach into internal state or helper functions.
 - **Seam 1, the panel (existing, highest)**: the mod test harness that mounts the pane and band against
   mocked filesystem, process and clock calls, as the current panel tests do. Every panel story is tested
   here: live phase changes (advance the fake clock and change a file, expect the new count), liveness
-  states, agent rows from a fixture stream log, drill-down and back by keys, focus kept across a
+  states, agent rows from the snapshot, drill-down and back by keys, focus kept across a
   refresh, actions running the right CLI command after confirmation, help listing the action table.
   Recorded stream logs from real claude, codex and cursor runs are kept as fixtures.
 - **Seam 2, the runner (existing)**: the runner's loop with a fake adapter, as the current runner tests
@@ -327,8 +337,10 @@ These are the additions the runner makes. Existing files keep their meaning.
 - **Seam 3, the adapters (existing)**: adapter tests with a replaced process call, as the current
   adapter tests do. Covers parsing the claude stream's result event into the same structured answer as
   before, usage extraction per tool, and the log being written while output arrives.
-- No new seams are introduced. The activity parser is tested through Seam 1 with fixture logs, not on
-  its own, unless a tool's format grows complex enough to need it.
+- No new seams are introduced. Reading a run folder (phases, agent activity from stream logs, usage,
+  liveness) is tested in the run model's tests against golden snapshot files
+  (`tests/test_runmodel.py`); the panel's tests are fed those same goldens through
+  `panel/hooks/goldens.test-data.ts`, which `UPDATE_GOLDEN=1` writes with them.
 - One manual smoke per slice in a scratch repo with a real run, watching the pane live, before the slice
   is called done.
 

@@ -48,37 +48,17 @@ export function contextBar(pct: number): string {
   return `${'▓'.repeat(full)}${'░'.repeat(cells - full)} ${pct}%`
 }
 
-const clock = (ms: number) => {
-  const d = new Date(ms)
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-}
-
 export const livenessColor: Record<Liveness, string> = { running: 'suggestion', quiet: 'warning', stopped: 'error', finished: 'success' }
 
+// The needs-you field of the one-line band: "1 needs you", as the run model's counts say it.
 const needsText = (n: number) => (n ? `${n} need${n === 1 ? 's' : ''} you` : '')
 
-// What the run came to: "1 ready · 1 needs you · 2 deferred", zero parts left out. The pane header,
-// the band and the finished notification all say it this way.
-export function countsText(s: Snapshot): string {
-  const c = s.counts
-  return [c.ready ? `${c.ready} ready` : '', needsText(c.needsHuman), c.deferred ? `${c.deferred} deferred` : ''].filter(Boolean).join(' · ')
-}
-
-const resumeHint = (s: Snapshot) => `stopped · resume: supersprint.py run --resume ${s.runId} --detach`
-
-export function livenessLabel(s: Snapshot): string {
-  if (s.liveness === 'running') return 'running'
-  if (s.liveness === 'quiet') return `quiet for ${short(s.nowMs - s.lastChangeMs)} (agents may still be working)`
-  if (s.liveness === 'stopped') return resumeHint(s)
-  return [`finished${s.finishedMs ? ` ${clock(s.finishedMs)}` : ''}`, countsText(s)].filter(Boolean).join(' · ')
-}
-
 // The run's state in the one-line band, where it takes the busiest ticket's place: empty while it
-// plainly runs.
+// plainly runs. Its words are the run model's: the snapshot's counts text and quiet minutes.
 function bandState(s: Snapshot): string {
-  if (s.liveness === 'quiet') return `quiet for ${short(s.nowMs - s.lastChangeMs)}`
+  if (s.liveness === 'quiet') return `quiet for ${short((s.quietMinutes ?? 0) * 60_000)}`
   if (s.liveness === 'stopped') return 'stopped' // its resume command goes last on the line: it is cut first
-  if (s.liveness === 'finished') return ['finished', countsText(s)].filter(Boolean).join(' · ')
+  if (s.liveness === 'finished') return ['finished', s.countsText].filter(Boolean).join(' · ')
   return ''
 }
 
@@ -201,7 +181,7 @@ export function band(el: ElementTable, s: Snapshot, maxRows: number) {
     <Box flexDirection="column">
       <Text wrap="truncate-end">
         <Text bold>supersprint</Text>
-        <Text color={tone}> {livenessLabel(s)}</Text>
+        <Text color={tone}> {s.livenessLabel}</Text>
         <Text dimColor> · {elapsed(s)} · {phases} · /supersprint-panel for more</Text>
       </Text>
       {shown.map(t => ticketLine(el, t, s))}
@@ -238,7 +218,7 @@ function header(el: ElementTable, s: Snapshot) {
   return (
     <Text wrap="truncate-end">
       <Text bold>run {s.runId}</Text>
-      <Text color={livenessColor[s.liveness]}> · {livenessLabel(s)}</Text>
+      <Text color={livenessColor[s.liveness]}> · {s.livenessLabel}</Text>
       <Text dimColor>
         {' '}
         · {elapsed(s)}

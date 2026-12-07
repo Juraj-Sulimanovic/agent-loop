@@ -1,5 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 
+import type { Snapshot } from '../types'
+
+import { GOLDEN } from './goldens.test-data'
 import { EMPTY, escaped, opened } from './nav'
 import { phaseMark } from './views'
 
@@ -26,18 +29,28 @@ const BAND = (maxRows: number) => ({
 // The state folder the fake project has; a test can move it, as an agent-loop project set up before 0.12.0.
 let STATE = ''
 let RUN = ''
+const RUN_ID = '20261027-113232'
 function stateAt(dir: string) {
   STATE = dir
-  RUN = `${dir}/runs/20261027-113232`
+  RUN = `${dir}/runs/${RUN_ID}`
 }
 stateAt('/repo/.git/supersprint')
-const at = (hms: string) => Date.parse(`2026-10-27T${hms}`)
-const START = at('11:40:00')
+// The goldens are written in UTC; so is every time here.
+const at = (hms: string) => Date.parse(`2026-10-27T${hms}Z`)
+const START = GOLDEN['mid-build']!.nowMs // 11:40:00
 
-// A run mid-build: #824 has two reviewers running, #825 is ready, #826 was deferred and #827
-// waits for #824. Each test starts from this and changes what it needs.
+// A golden snapshot (tests/golden/snapshot), as the run model writes it: a copy a test may change.
+const golden = (name: string): Snapshot => JSON.parse(JSON.stringify(GOLDEN[name]))
+const tk = (s: Snapshot, id: string) => s.tickets.find(t => t.id === id)!
+
+// The run the tests watch is the run model's snapshot file. The raw run folder below is what the
+// drill-down and the factory screens still read; it is the same run mid-build: #824 has two
+// reviewers running, #825 is ready, #826 was deferred and #827 waits for #824.
 type Fixture = {
   now: number
+  snap: Snapshot | null // <run>/snapshot.json; null: no file
+  snapMtime: number
+  snapText?: string // what a read of the file gives instead, when set: a damaged file
   tickets: Record<string, object>
   finished: string | null
   files: Record<string, number> // run folder file -> mtime
@@ -48,14 +61,15 @@ type Fixture = {
   others: Record<string, string> // files outside the run folder, by absolute path
   stat: string // what git diff --stat prints for a worktree
   hasRun: boolean // the run folder exists yet
-  planOnly: boolean
   cli: Record<string, { stdout: string; exitCode?: number; stderr?: string }> // supersprint.py args -> answer
-  history: { id: string; started: string; finished: string | null; mtimeMs: number; files: { name: string; mtimeMs: number; body?: string }[] }[]
+  history: { id: string; started: string; finished: string | null; mtimeMs: number; files: { name: string; mtimeMs: number; body?: string }[]; snap?: Snapshot }[]
 }
 
 function fixture(): Fixture {
   return {
     now: START,
+    snap: golden('mid-build'),
+    snapMtime: START,
     finished: null,
     tickets: {
       '824': { ref: '#824', name: 'Show runs without reading their payload', stage: 'review-spec', rounds: 1, risk: 'high' },
@@ -89,7 +103,6 @@ function fixture(): Fixture {
     others: {},
     stat: '',
     hasRun: true,
-    planOnly: false,
     cli: {},
     history: [],
   }
@@ -97,13 +110,23 @@ function fixture(): Fixture {
 
 let fx = fixture()
 
+// The runner writes the snapshot again: a new file, a new mtime.
+function write(s: Snapshot) {
+  fx.snap = s
+  fx.snapMtime += 1000
+}
+
+// The CLI's `snapshot <run>` answers with this snapshot.
+const answers = (s: Snapshot | object, run = RUN_ID) => {
+  fx.cli[`snapshot ${run}`] = { stdout: `${JSON.stringify(s, null, 2)}\n` }
+}
+
 function runJson() {
   return JSON.stringify({
-    id: '20261027-113232',
+    id: RUN_ID,
     started: '2026-10-27T11:32:32',
     finished: fx.finished,
     pid: 4242,
-    ...(fx.planOnly ? { planOnly: true } : {}),
     agents: { default: 'claude', review: 'codex' },
     prepared: ['824', '825', '826', '827'].map(id => ({ id, worktree: `/w/${id}`, branch: `feat/${id}`, base: 'origin/main' })),
     tickets: fx.tickets,
@@ -112,13 +135,17 @@ function runJson() {
 
 const sizeOf = (name: string) => (name === 'run.json' ? runJson().length : (fx.contents[name] ?? 'x').length)
 const entry = (name: string, mtimeMs: number, kind = 'file') => ({ name, kind, size: sizeOf(name), mtimeMs, isLink: false })
+const fileStat = (body: string, mtimeMs: number) => ({ value: { kind: 'file', size: body.length, mtimeMs, isLink: false } })
 let reads: { name: string; offset?: number; length?: number }[] = [] // what the panel read of the run folder
+let snapStats = 0 // stats of the run's snapshot.json
+let snapReads = 0 // reads of it
 let copied: string[] = [] // what the panel put on the clipboard
 let diffs: string[] = [] // what each git diff --stat compared against
 let opens = 0 // how often the panel opened its pane
 let cli: string[][] = [] // supersprint.py argv the panel ran
 let notes: string[] = [] // notifications it raised
 let prompts: string[] = [] // prompts it handed to Claude
+const asked = () => cli.filter(a => a[0] === 'snapshot').length
 
 // Returns the mocked clock: advancing it fires the panel's refresh timer.
 function project(on: any) {
@@ -135,16 +162,15 @@ function project(on: any) {
       if (hit) return { value: { exitCode: hit.exitCode ?? 0, stdout: hit.stdout, stderr: hit.stderr ?? '' } }
       const sub = args[0]
       if (sub === 'stack') return { value: { exitCode: 1, stdout: '', stderr: 'no ready tickets' } }
+      if (sub === 'snapshot') return { value: { exitCode: 1, stdout: '', stderr: 'No runs yet.' } }
       const stdout = sub === 'findings' ? 'No finding recurred across the last 0 run(s).\n' : sub === 'tickets' || sub === 'handoffs' ? '[]\n' : '{}\n'
       return { value: { exitCode: 0, stdout, stderr: '' } }
     }
-    if (argv.includes('--shortstat')) return { value: { exitCode: 0, stdout: ' 3 files changed, 120 insertions(+), 4 deletions(-)\n', stderr: '' } }
     if (argv.includes('merge-base')) return { value: { exitCode: 0, stdout: 'f0rk000\n', stderr: '' } }
     if (argv.includes('--stat')) {
       diffs.push(argv[argv.length - 1] as string)
       return { value: { exitCode: 0, stdout: fx.stat, stderr: '' } }
     }
-    if (argv.includes('ls-files')) return { value: { exitCode: 0, stdout: 'app/new.py\n', stderr: '' } }
     return { value: { exitCode: 0, stdout: '/repo/.git\n', stderr: '' } }
   })
   on('command.register', () => ({ value: { command: 'supersprint-panel' } }))
@@ -170,7 +196,7 @@ function project(on: any) {
   on('fs.exists', (_: unknown, e: any) => ({ value: e.path === `${STATE}/config.json` || e.path === `${STATE}/runs` }))
   on('fs.list', (_: unknown, e: any) => {
     if (e.path === `${STATE}/runs`) {
-      const runs = fx.hasRun ? [entry('20261027-113232', START, 'dir')] : []
+      const runs = fx.hasRun ? [entry(RUN_ID, START, 'dir')] : []
       for (const h of fx.history) runs.push(entry(h.id, h.mtimeMs, 'dir'))
       return { value: runs }
     }
@@ -180,16 +206,31 @@ function project(on: any) {
     if (fx.beatAgeMs !== null) files.push(entry('heartbeat.json', clock.now() - fx.beatAgeMs))
     return { value: files }
   })
-  on('fs.stat', () => ({ value: { kind: 'file', size: 1, mtimeMs: fx.files['run.json'], isLink: false } }))
+  on('fs.stat', (_: unknown, e: any) => {
+    if (e.path === `${RUN}/snapshot.json`) {
+      snapStats++
+      return fx.snap && fx.hasRun ? fileStat(JSON.stringify(fx.snap), fx.snapMtime) : { deny: 'ENOENT' }
+    }
+    const past = fx.history.find(h => e.path.startsWith(`${STATE}/runs/${h.id}/`))
+    if (e.path.endsWith('/snapshot.json')) return past?.snap ? fileStat(JSON.stringify(past.snap), past.mtimeMs) : { deny: 'ENOENT' }
+    if (past) return fileStat('{}', past.mtimeMs) // its run.json
+    return fileStat(runJson(), fx.files['run.json']!)
+  })
   on('fs.read', (_: unknown, e: any) => {
     if (e.path in fx.others) return { value: fx.others[e.path] }
     const past = fx.history.find(h => e.path.startsWith(`${STATE}/runs/${h.id}/`))
     if (past) {
       const name = e.path.slice(`${STATE}/runs/${past.id}/`.length)
+      if (name === 'snapshot.json' && past.snap) return { value: JSON.stringify(past.snap) }
       if (name === 'run.json') return { value: JSON.stringify({ id: past.id, started: past.started, finished: past.finished, tickets: {} }) }
       const file = past.files.find(f => f.name === name)
       if (file?.body !== undefined) return { value: file.body }
       return { deny: 'ENOENT' }
+    }
+    if (e.path === `${RUN}/snapshot.json`) {
+      snapReads++
+      if (fx.snapText !== undefined) return { value: fx.snapText }
+      return fx.snap ? { value: JSON.stringify(fx.snap) } : { deny: 'ENOENT' }
     }
     if (e.path === `${RUN}/run.json`) return { value: runJson() }
     if (e.path === `${RUN}/log.txt`) return { value: fx.log.join('\n') + '\n' }
@@ -210,6 +251,8 @@ async function start($: any, on: any, change?: (f: Fixture) => void) {
   fx = fixture()
   stateAt('/repo/.git/supersprint')
   reads = []
+  snapStats = 0
+  snapReads = 0
   copied = []
   diffs = []
   opens = 0
@@ -223,6 +266,59 @@ async function start($: any, on: any, change?: (f: Fixture) => void) {
 }
 
 const text = async (ui: any, query: RegExp) => (await ui.find({ type: 'Text', text: query }))?.text as string | undefined
+
+// --- edits of a golden, as the run model would write them -------------------------------------
+
+// #824's reviewers finished and its handoff started at `when`.
+function handedOff(s: Snapshot, when: number): Snapshot {
+  const t = tk(s, '824')
+  Object.assign(t, { stage: 'handoff', phase: 'Handoff', running: [{ label: 'handoff', startMs: when, tool: 'claude' }] })
+  t.steps = [
+    ...t.steps.filter(x => x.name !== 'review'),
+    { name: 'review', state: 'done', startMs: at('11:39:58'), endMs: when, marks: { done: 3, total: 3 } },
+    { name: 'handoff', state: 'running', startMs: when, endMs: null },
+  ]
+  s.phases = [
+    { name: 'Plan', done: 3, total: 4 },
+    { name: 'Build', done: 2, total: 2 },
+    { name: 'Review', done: 2, total: 2 },
+    { name: 'Handoff', done: 1, total: 2 },
+  ]
+  s.progress = { done: 7, total: 12 }
+  s.lastChangeMs = when
+  s.writtenAtMs = when
+  return s
+}
+
+// #826 came to need the person, instead of being deferred.
+function needs826(s: Snapshot): Snapshot {
+  Object.assign(tk(s, '826'), { status: 'needs-human', why: 'overlaps #824 on runs.ts' })
+  s.counts = { ready: 1, needsHuman: 1, deferred: 0 }
+  s.countsText = '1 ready · 1 needs you'
+  s.progress = { done: 10, total: 16 }
+  s.phases = [
+    { name: 'Plan', done: 3, total: 4 },
+    { name: 'Build', done: 3, total: 3 },
+    { name: 'Review', done: 2, total: 3 },
+    { name: 'Handoff', done: 2, total: 3 },
+  ]
+  return s
+}
+
+// The run finished at `when`, as it stood; nothing of it runs any more.
+function finished(s: Snapshot, when: number, hhmm: string): Snapshot {
+  for (const t of s.tickets) t.running = []
+  Object.assign(s, { liveness: 'finished', finishedMs: when, nowMs: when, lastChangeMs: when, writtenAtMs: when, estimateMs: null })
+  s.livenessLabel = [`finished ${hhmm}`, s.countsText].filter(Boolean).join(' · ')
+  return s
+}
+
+// #824's spec reviewer runs on claude, and its stream says what it does.
+function claudeSpec(s: Snapshot): Snapshot {
+  const a = tk(s, '824').running.find(x => x.label === 'review-spec')!
+  Object.assign(a, { tool: 'claude', model: 'claude-opus-5-5', action: 'Bash pytest -k runs -q', contextTokens: 620004, contextPct: 62 })
+  return s
+}
 
 test('the phase a ticket is in is blue, and an empty one runs instead of sitting gray', () => {
   const live = { liveness: 'running' as const, tickets: [{ phase: 'Build' as const }] }
@@ -265,12 +361,13 @@ test('a waiting ticket says whom it waits for and how long, and its strip shows 
 
 test('a finished wait and a re-plan show on the strip, and the reason is gone once it moves on', async ($, on) => {
   await start($, on, f => {
-    f.tickets['827'] = { ref: '#827', name: 'Archive runs', stage: 'implement', why: '' }
-    Object.assign(f.files, {
-      '827.plan2.prompt.md': at('11:36:01'),
-      '827.plan2.json': at('11:37:00'),
-      '827.implement.prompt.md': at('11:37:01'),
-    })
+    const t = tk(f.snap!, '827')
+    Object.assign(t, { stage: 'implement', phase: 'Build', why: '', running: [{ label: 'implement', startMs: at('11:37:01'), tool: 'claude' }] })
+    t.steps = [
+      { name: 'waited', state: 'done', startMs: at('11:33:40'), endMs: at('11:36:01'), note: '#824' },
+      { name: 're-plan', state: 'done', startMs: at('11:36:01'), endMs: at('11:37:00') },
+      { name: 'implement', state: 'running', startMs: at('11:37:01'), endMs: null },
+    ]
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await text(ui, /⏸|✔ waited/)).toMatch(/✔ waited for #824 2m21s → ✔ re-plan 59s → ● implement 2m59s/)
@@ -283,48 +380,43 @@ test('the phases move within a second of the runner writing', async ($, on) => {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await text(ui, /^Review \d/))).toMatch(/1\/2/)
 
-  // #824's reviewers finish and its handoff starts
-  fx.tickets['824'] = { ...fx.tickets['824'], stage: 'handoff' }
-  Object.assign(fx.files, {
-    '824.review-spec.json': at('11:40:00'),
-    '824.review-correctness.json': at('11:40:00'),
-    '824.handoff.prompt.md': at('11:40:00'),
-    'run.json': at('11:40:00'),
-  })
+  write(handedOff(golden('mid-build'), at('11:40:00'))) // #824's reviewers finish and its handoff starts
   await clock.advance(1000)
 
   expect((await text(ui, /^Review \d/))).toMatch(/2\/2/)
   expect((await text(ui, /^Handoff \d/))).toMatch(/1\/2/)
   expect(await text(ui, /#824 Show runs/)).toMatch(/handoff 1s/)
-  expect(await text(ui, /● review ●●● 2s → ● handoff 1s|✔ review ●●● 2s → ● handoff 1s/)).toBeDefined()
+  expect(await text(ui, /✔ review ●●● 2s → ● handoff 1s/)).toBeDefined()
   await ui.unmount()
 })
 
-test('a long agent call with a live heartbeat is never stopped', async ($, on) => {
+test('a long agent call with a live runner is never stopped', async ($, on) => {
   await start($, on, f => {
     f.now = at('12:10:00') // run.json last written half an hour ago
-    f.files['824.review-spec.log'] = f.now - 3000 // but the reviewer's log still moves
+    f.snap!.writtenAtMs = f.now - 3000 // but the runner still writes the snapshot
+    f.pidAlive = false // which is enough: a fresh snapshot is never stopped
   })
   const band = await $.ui.mount({ ...BAND(8), surface: 'terminal' })
   const header = await text(band, /supersprint/)
-  expect(header).toMatch(/ running ·/)
+  expect(header).toMatch(/ running · 37m28s/)
   expect(header).not.toMatch(/stopped|quiet/)
+  expect(asked()).toBe(0)
   await band.unmount()
 })
 
 test('a live run with nothing written for 10 minutes is quiet, not stopped', async ($, on) => {
   await start($, on, f => {
-    f.now = at('12:00:00')
+    f.snap = golden('quiet')
+    f.now = f.snap.nowMs
   })
   const band = await $.ui.mount({ ...BAND(8), surface: 'terminal' })
-  expect(await text(band, /supersprint/)).toMatch(/quiet for 20m \(agents may still be working\)/)
+  expect(await text(band, /supersprint/)).toMatch(/quiet for 11m \(agents may still be working\)/)
   await band.unmount()
 })
 
-test('a stale heartbeat and a dead runner read as stopped, with the resume command', async ($, on) => {
+test('a stopped snapshot reads as stopped, with the resume command', async ($, on) => {
   await start($, on, f => {
-    f.beatAgeMs = 60_000
-    f.pidAlive = false
+    f.snap = golden('stopped')
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await text(ui, /run 20261027-113232/)).toMatch(/stopped · resume: supersprint.py run --resume 20261027-113232 --detach/)
@@ -332,29 +424,70 @@ test('a stale heartbeat and a dead runner read as stopped, with the resume comma
   await ui.unmount()
 })
 
-test('a stale heartbeat alone is not enough: a live runner is still running', async ($, on) => {
-  await start($, on, f => {
-    f.beatAgeMs = null // a runner from before the heartbeat
+test('a stale snapshot and a dead runner ask the CLI once, which says stopped', async ($, on) => {
+  const clock = await start($, on, f => {
+    f.now = START + 60_000 // nobody wrote the snapshot for a minute
+    f.pidAlive = false
+    answers(golden('stopped'))
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/stopped · resume: supersprint.py run --resume 20261027-113232 --detach/)
+  expect(await text(ui, /#824 Show runs/)).toMatch(/stopped at review-spec/)
+  for (let i = 0; i < 4; i++) await clock.advance(5000)
+  expect(asked()).toBe(1) // the answer holds until the file changes
+  await ui.unmount()
+})
+
+test('a dead runner whose heartbeat is still fresh is asked about again, until the CLI says stopped', async ($, on) => {
+  const clock = await start($, on, f => {
+    f.now = START + 20_000
+    f.pidAlive = false
+    answers({ ...golden('mid-build'), nowMs: f.now, writtenAtMs: f.now }) // the heartbeat is a few seconds old
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await text(ui, /run 20261027-113232/)).toMatch(/· running ·/)
+  answers(golden('stopped'))
+  for (let i = 0; i < 5; i++) await clock.advance(1000)
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/stopped · resume/)
+  expect(asked()).toBe(2)
+  await ui.unmount()
+})
+
+test('a stale snapshot alone is not enough: a live runner is still running', async ($, on) => {
+  await start($, on, f => {
+    f.now = START + 60_000
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/· running ·/)
+  expect(asked()).toBe(0)
+  await ui.unmount()
+})
+
+test('a stale snapshot, a dead runner and a CLI that fails read as stopped, in the run model\'s words', async ($, on) => {
+  await start($, on, f => {
+    f.now = START + 60_000
+    f.pidAlive = false
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/stopped · resume: supersprint.py run --resume 20261027-113232 --detach · 7m26s/)
+  expect(await text(ui, /#824 Show runs/)).toMatch(/stopped at review-spec/)
   await ui.unmount()
 })
 
 test('a finished run says when and how it ended', async ($, on) => {
   await start($, on, f => {
-    f.finished = '2026-10-27T11:39:59'
-    f.tickets['824'] = { ...f.tickets['824'], stage: 'done', status: 'needs-human', why: 'still failing review after 2 fix round(s)' }
-    f.tickets['827'] = { ...f.tickets['827'], stage: 'done', status: 'deferred', why: 'waits on #824, which did not finish ready' }
+    f.snap = golden('finished')
+    f.now = f.snap.writtenAtMs
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await text(ui, /run 20261027-113232/)).toMatch(/finished 11:39 · 1 ready · 1 needs you · 2 deferred · 7m27s/)
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/finished 11:40 · 1 ready · 1 needs you · 2 deferred · 7m28s/)
   await ui.unmount()
 })
 
 test('an agent call that failed is not shown as running', async ($, on) => {
   await start($, on, f => {
-    f.log.push('2026-10-27T11:39:59 #824 review-spec failed: codex timed out after 30 min')
+    const t = tk(f.snap!, '824')
+    t.running = t.running.filter(a => a.label !== 'review-spec')
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   const busy = await text(ui, /#824 Show runs/)
@@ -365,26 +498,16 @@ test('an agent call that failed is not shown as running', async ($, on) => {
 
 test('a finished review round says what it found', async ($, on) => {
   await start($, on, f => {
-    Object.assign(f.files, {
-      '825.review-spec.prompt.md': at('11:36:01'),
-      '825.review-spec.json': at('11:37:00'),
-      '825.verify-1.prompt.md': at('11:37:01'),
-      '825.verify-1.json': at('11:37:30'),
-      '825.round0.json': at('11:37:30'),
-    })
-    f.contents['825.round0.json'] = JSON.stringify({
-      findings: [{ severity: 'major' }, { severity: 'minor' }, { severity: 'minor' }],
-      refuted: [{ severity: 'blocker' }],
-    })
+    f.snap = golden('finished')
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await text(ui, /✔ review ●● 1m29s/)).toMatch(/✔ review ●● 1m29s \(1 major, 2 minor\)/) // refuted ones are not counted
+  expect(await text(ui, /✔ review ●● 1m29s/)).toMatch(/✔ review ●● 1m29s \(1 major, 2 minor\)/)
   await ui.unmount()
 })
 
 test('when the run has ended, an agent that never answered is not shown running', async ($, on) => {
   await start($, on, f => {
-    f.finished = '2026-10-27T11:39:59'
+    f.snap = golden('stopped')
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await text(ui, /review ●○○/)).toMatch(/✖ review ●○○/)
@@ -392,14 +515,15 @@ test('when the run has ended, an agent that never answered is not shown running'
   await ui.unmount()
 })
 
-test('a run that has just started is not stopped before its first heartbeat', async ($, on) => {
+test('a run that has just started is not stopped before its first write', async ($, on) => {
   await start($, on, f => {
-    f.now = at('11:32:40') // eight seconds after it was created
-    f.beatAgeMs = null
+    f.snap!.startedMs = START - 8000 // eight seconds after it was created
+    f.snap!.writtenAtMs = START - 60_000
     f.pidAlive = false // and its pid not written yet
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await text(ui, /run 20261027-113232/)).toMatch(/· running ·/)
+  expect(asked()).toBe(0)
   await ui.unmount()
 })
 
@@ -419,10 +543,14 @@ test('without a run the pane says so', async ($, on) => {
   await ui.unmount()
 })
 
-test('a project set up as agent-loop shows its run from the old state folder', async ($, on) => {
-  await start($, on, () => stateAt('/repo/.git/agent-loop'))
+test('a project set up as agent-loop shows its run from the old state folder, through the CLI', async ($, on) => {
+  await start($, on, f => {
+    stateAt('/repo/.git/agent-loop')
+    f.snap = null // a run from before the snapshot file
+    answers(golden('legacy'))
+  })
   const band = await $.ui.mount({ ...BAND(8), surface: 'terminal' })
-  expect(await text(band, /supersprint/)).toMatch(/running · 7m28s/)
+  expect(await text(band, /supersprint/)).toMatch(/stopped · resume: supersprint.py run --resume 20261027-113232 --detach · 1m09s/)
   await band.unmount()
 })
 
@@ -462,7 +590,147 @@ test('without a run the band makes way', async ($, on) => {
   await band.unmount()
 })
 
-// --- what each agent is doing (PNL-4) -------------------------------------------------------
+// --- reading the snapshot ------------------------------------------------------------------------
+
+test('each tick stats the snapshot once, and reads it only when it changed', async ($, on) => {
+  const clock = await start($, on)
+  const stats = snapStats
+  const readsBefore = snapReads
+  expect(readsBefore).toBe(1)
+  for (let i = 0; i < 3; i++) await clock.advance(1000)
+  expect(snapStats - stats).toBe(3)
+  expect(snapReads).toBe(readsBefore) // unchanged: not read again
+  write(handedOff(golden('mid-build'), at('11:40:03')))
+  await clock.advance(1000)
+  expect(snapStats - stats).toBe(4)
+  expect(snapReads).toBe(readsBefore + 1)
+})
+
+test('a live run counts up every second between the runner\'s writes', async ($, on) => {
+  const clock = await start($, on)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/running · 7m28s/)
+  await clock.advance(1000)
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/running · 7m29s/)
+  expect(await text(ui, /#824 Show runs/)).toMatch(/review-correctness 3s, review-spec 3s/)
+  expect(snapReads).toBe(1)
+  await ui.unmount()
+})
+
+for (const name of Object.keys(GOLDEN)) {
+  test(`the pane and the band say what \`snapshot --json\` says: ${name}`, async ($, on) => {
+    const s = golden(name)
+    await start($, on, f => {
+      f.snap = s
+      f.now = s.nowMs
+    })
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect(await text(ui, /^run 20261027-113232/)).toContain(` · ${s.livenessLabel} · `)
+    for (const p of s.phases) expect(await text(ui, new RegExp(`^${p.name} \\d`))).toContain(`${p.done}/${p.total}`)
+    await ui.unmount()
+    const band = await $.ui.mount({ ...BAND(8), surface: 'terminal' })
+    const header = (await text(band, /^supersprint/)) ?? ''
+    expect(header).toContain(`supersprint ${s.livenessLabel} · `)
+    for (const p of s.phases) expect(header).toContain(`${p.name} ${p.done}/${p.total}`)
+    await band.unmount()
+    if (s.liveness === 'finished') {
+      const line = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
+      expect(await text(line, /^supersprint/)).toContain(`finished · ${s.countsText} · `)
+      await line.unmount()
+    }
+  })
+}
+
+test('the words come from the snapshot verbatim, in the notification too', async ($, on) => {
+  const clock = await start($, on)
+  const s = finished(golden('mid-build'), at('11:40:02'), '11:40')
+  Object.assign(s, { countsText: 'X-COUNTS', livenessLabel: 'X-LABEL' })
+  write(s)
+  await clock.advance(1000)
+  expect(notes).toEqual([`Run ${RUN_ID} finished · X-COUNTS`])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /^run 20261027-113232/)).toMatch(/ · X-LABEL · /)
+  await ui.unmount()
+  const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
+  expect(await text(band, /^supersprint/)).toMatch(/ · finished · X-COUNTS · /)
+  await band.unmount()
+  write({ ...golden('quiet'), quietMinutes: 42, writtenAtMs: at('11:40:04') })
+  await clock.advance(5000)
+  const quiet = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
+  expect(await text(quiet, /^supersprint/)).toMatch(/ · quiet for 42m · /)
+  await quiet.unmount()
+})
+
+test('a snapshot of a shape the panel does not know asks the CLI, and shows its answer', async ($, on) => {
+  await start($, on, f => {
+    f.snap = { ...golden('mid-build'), shape: 'run-snapshot-99', tools: 'from the file' }
+    answers({ ...golden('mid-build'), tools: 'from the CLI' })
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/· from the CLI$/)
+  expect(asked()).toBe(1)
+  await ui.unmount()
+})
+
+test('a CLI answer of an unknown shape is declined: the last good snapshot stays, and nothing is announced', async ($, on) => {
+  const clock = await start($, on)
+  const foreign = { ...needs826(finished(golden('mid-build'), at('11:40:01'), '11:40')), shape: 'run-snapshot-99' }
+  answers(foreign)
+  write(foreign)
+  await clock.advance(1000)
+  expect(asked()).toBe(1)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/· running ·/)
+  expect(notes).toEqual([])
+  await ui.unmount()
+})
+
+test('with no good snapshot at all, an unknown shape shows no run', async ($, on) => {
+  await start($, on, f => {
+    f.snap = { ...golden('mid-build'), shape: 'run-snapshot-99' }
+    answers({ ...golden('finished'), shape: 'run-snapshot-99' })
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text' }))?.text).toBe('No supersprint run in this project yet.')
+  expect(notes).toEqual([])
+  await ui.unmount()
+})
+
+test('a damaged snapshot file asks the CLI when there is no earlier one, and keeps the earlier one otherwise', async ($, on) => {
+  const clock = await start($, on, f => {
+    f.snapText = '{"shape": "run-snapshot-1", "liv'
+    answers({ ...golden('mid-build'), tools: 'from the CLI' })
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/· from the CLI$/)
+  fx.snapText = undefined
+  write({ ...golden('mid-build'), tools: 'from the file' })
+  await clock.advance(1000)
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/· from the file$/)
+  fx.snapText = '{"half'
+  write(golden('finished'))
+  await clock.advance(1000)
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/· running · .*· from the file$/) // the earlier file stays
+  expect(asked()).toBe(1)
+  await ui.unmount()
+})
+
+test('a run without a snapshot file asks the CLI, at most every five seconds', async ($, on) => {
+  const clock = await start($, on, f => {
+    f.snap = null
+    answers(golden('mid-build'))
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/running · 7m28s/)
+  for (let i = 0; i < 4; i++) await clock.advance(1000)
+  expect(asked()).toBe(1)
+  expect(await text(ui, /run 20261027-113232/)).toMatch(/running · 7m32s/) // its clock still moves
+  await clock.advance(1000)
+  expect(asked()).toBe(2)
+  await ui.unmount()
+})
+
+// --- what each agent is doing ----------------------------------------------------------------
 
 // An agent log as the runner writes it: the command, then one JSON event per line.
 const streamLog = (cmd: string, events: object[]) => `$ ${cmd}\n--- stdout\n${events.map(e => JSON.stringify(e)).join('\n')}\n`
@@ -482,74 +750,49 @@ const CLAUDE_LOG = streamLog('claude -p --output-format stream-json --verbose --
   claudeCall('Bash', { command: 'pytest -k runs -q', description: 'Run the runs tests' }, 620004),
 ])
 
-test('a running claude agent shows its model, latest tool call and how full its context is', async ($, on) => {
+test('a running agent shows its tool, model, latest tool call and context', async ($, on) => {
   await start($, on, f => {
-    f.files['824.review-spec.log'] = at('11:39:59')
-    f.contents['824.review-spec.log'] = CLAUDE_LOG
+    f.snap = golden('streams')
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await text(ui, /● review-spec · /)).toMatch(/review-spec · claude claude-opus-5-5 · 2s · Bash pytest -k runs -q · ctx ▓▓▓░░ 62%$/)
+  expect(await text(ui, /● review-spec · /)).toMatch(/review-spec · claude claude-haiku-5-5 · 2s · answering · ctx 28k$/)
+  expect(await text(ui, /● implement · /)).toMatch(/implement · cursor Grok 4\.7 256K High Fast · 2m59s · \$ git ls-files$/)
   await ui.unmount()
 })
 
-test('a log caught empty, just created, is read again once the agent writes to it', async ($, on) => {
-  const clock = await start($, on, f => {
-    f.files['824.review-spec.log'] = at('11:39:59')
-    f.contents['824.review-spec.log'] = ''
+test('a running agent whose context window is known shows how full it is', async ($, on) => {
+  await start($, on, f => {
+    f.snap = claudeSpec(golden('mid-build'))
   })
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await text(ui, /● review-spec · /)).toMatch(/review-spec · codex · 2s$/) // nothing yet: the run's review tool
-  fx.contents['824.review-spec.log'] = CLAUDE_LOG
-  fx.files['824.review-spec.log'] = at('11:40:01')
-  await clock.advance(1000)
-  expect(await text(ui, /● review-spec · /)).toMatch(/review-spec · claude claude-opus-5-5 · 3s · Bash pytest -k runs -q/)
-  await ui.unmount()
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await text(pane, /● review-spec · /)).toMatch(/review-spec · claude claude-opus-5-5 · 2s · Bash pytest -k runs -q · ctx ▓▓▓░░ 62%$/)
+  await pane.unmount()
 })
 
 test('an agent whose stream says nothing readable still shows its tool and time', async ($, on) => {
-  await start($, on, f => {
-    f.files['824.review-correctness.log'] = at('11:39:59')
-    f.contents['824.review-correctness.log'] = '$ codex exec -C /w/824 --json\n--- stdout\nWARNING: not an event\n{"half": \n'
-  })
+  await start($, on)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await text(ui, /● review-correctness · /)).toMatch(/review-correctness · codex · 2s$/) // from the log's header
-  expect(await text(ui, /● review-spec · /)).toMatch(/review-spec · codex · 2s$/) // no log yet: the run's review tool
+  expect(await text(ui, /● review-correctness · /)).toMatch(/review-correctness · codex · 2s$/)
+  expect(await text(ui, /● review-spec · /)).toMatch(/review-spec · codex · 2s$/)
   await ui.unmount()
 })
 
 test('the header totals what the finished agents reported, and each step shows its own', async ($, on) => {
   await start($, on, f => {
-    f.contents['824.plan.json'] = JSON.stringify({
-      files: ['runs.ts', 'api.ts', 'runs.test.ts'],
-      usage: { tool: 'claude', model: 'claude-opus-5-5', inputTokens: 1000, outputTokens: 1000, cacheReadTokens: 19000, costUsd: 0.05, contextWindow: 1000000 },
-    })
-    f.contents['824.implement.json'] = JSON.stringify({ usage: { tool: 'claude', inputTokens: 30000, outputTokens: 10000, costUsd: 0.25 } })
-    f.contents['825.implement.json'] = JSON.stringify({ usage: { tool: 'codex', inputTokens: 900, outputTokens: 100 } }) // codex reports no cost
+    f.snap = golden('finished')
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await text(ui, /run 20261027-113232/)).toMatch(/7m28s · 62k tok · \$0\.30 · /)
   const strip824 = await text(ui, /✔ plan 1m08s/)
   expect(strip824).toMatch(/✔ plan 1m08s \(3 files · 21k tok · \$0\.05\)/)
   expect(strip824).toMatch(/✔ implement 4m19s \(40k tok · \$0\.25\)/)
-  expect(await text(ui, /✔ implement 2m19s/)).toMatch(/\(1k tok\)$/)
+  expect(await text(ui, /✔ implement 2m19s/)).toMatch(/\(1k tok\) → /)
   await ui.unmount()
 })
 
 test('a handoff that failed twice shows why, and the ticket points at resume', async ($, on) => {
   await start($, on, f => {
-    f.tickets['824'] = {
-      ...(f.tickets['824'] as object),
-      stage: 'done',
-      status: 'needs-human',
-      why: 'the handoff step failed twice; `supersprint.py run --resume 20261027-113232` tries only the handoff again',
-    }
-    Object.assign(f.files, {
-      '824.review-spec.json': at('11:39:59'),
-      '824.review-correctness.json': at('11:39:59'),
-      '824.handoff.prompt.md': at('11:40:00'),
-      '824.handoff2.prompt.md': at('11:40:00'),
-    })
-    f.log.push('2026-10-27T11:40:00 #824 handoff failed: claude exited 1: overloaded', '2026-10-27T11:40:00 #824 handoff2 failed: claude exited 1: overloaded')
+    f.snap = golden('finished')
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await text(ui, /✖ #824/)).toMatch(/failed twice; `supersprint.py run --resume 20261027-113232` tries only the handoff again/)
@@ -557,48 +800,7 @@ test('a handoff that failed twice shows why, and the ticket points at resume', a
   await ui.unmount()
 })
 
-test('a huge last event does not hide the agent: the panel reads a longer tail', async ($, on) => {
-  const big = { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'x'.repeat(70 * 1024) }] } }
-  await start($, on, f => {
-    f.files['824.review-spec.log'] = at('11:39:59')
-    f.contents['824.review-spec.log'] = CLAUDE_LOG + JSON.stringify(big) + '\n'
-  })
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await text(ui, /● review-spec · /)).toMatch(/Bash pytest -k runs -q/)
-  await ui.unmount()
-})
-
-test('ten tickets with thirty agents read only the tails of their logs, and only when they grow', async ($, on) => {
-  // 1 MB of events before the latest call: reading whole logs every second would be 30 MB a tick.
-  const filler = JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'y'.repeat(1000) }] } })
-  const long = `$ claude -p --output-format stream-json\n--- stdout\n${`${filler}\n`.repeat(1000)}${JSON.stringify(claudeCall('Edit', { file_path: '/w/a.ts' }, 100004))}\n`
-  const ids = Array.from({ length: 10 }, (_, i) => String(900 + i))
-  const lenses = ['spec', 'correctness', 'standards']
-  const clock = await start($, on, f => {
-    f.tickets = Object.fromEntries(ids.map(id => [id, { ref: `#${id}`, name: `Ticket ${id}`, stage: 'review-spec' }]))
-    f.files = { 'run.json': at('11:39:58'), 'log.txt': at('11:39:58') }
-    f.contents = {}
-    for (const id of ids) {
-      for (const lens of lenses) {
-        f.files[`${id}.review-${lens}.prompt.md`] = at('11:39:58')
-        f.files[`${id}.review-${lens}.log`] = at('11:39:59')
-        f.contents[`${id}.review-${lens}.log`] = long
-      }
-    }
-  })
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await text(ui, /● review-standards · /)).toMatch(/Edit \/w\/a\.ts · ctx ▓░░░░ 10%/)
-
-  const logReads = () => reads.filter(r => r.name.endsWith('.log'))
-  expect(logReads().length).toBeGreaterThan(0)
-  for (const r of logReads()) expect(r.length ?? Infinity).toBeLessThanOrEqual(64 * 1024)
-  const before = logReads().length
-  await clock.advance(1000) // nothing grew
-  expect(logReads().length).toBe(before)
-  await ui.unmount()
-})
-
-// --- keyboard and drill-down (PNL-5) ---------------------------------------------------------
+// --- keyboard and drill-down ---------------------------------------------------------------
 
 const POINTED = /^▸ /
 const pointed = async (ui: any) => (await ui.findAll({ type: 'Text', text: POINTED })).map((t: any) => t.text as string)
@@ -625,11 +827,7 @@ test('a refresh while a row is focused keeps the focus on it', async ($, on) => 
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   for (let i = 0; i < 4; i++) await ui.press({ key: 'key-down' }) // #824, its two agents, #825
   expect((await pointed(ui))[0]).toMatch(/#825/)
-  fx.tickets['824'] = { ...(fx.tickets['824'] as object), stage: 'handoff' }
-  fx.files['824.review-spec.json'] = at('11:40:00')
-  fx.files['824.review-correctness.json'] = at('11:40:00')
-  fx.files['824.handoff.prompt.md'] = at('11:40:01')
-  fx.files['run.json'] = at('11:40:01')
+  write(handedOff(golden('mid-build'), at('11:40:01')))
   await clock.advance(1000)
   expect(await text(ui, /#824 Show runs/)).toMatch(/handoff/) // the run moved on…
   expect((await pointed(ui))[0]).toMatch(/#825/) // …and the focus stayed on #825, though rows above it changed
@@ -638,6 +836,7 @@ test('a refresh while a row is focused keeps the focus on it', async ($, on) => 
 
 // #824 with a plan, a first review that found things (one refuted), a fix round and a handoff.
 function reviewed(f: Fixture) {
+  Object.assign(tk(f.snap!, '824'), { stage: 'done', phase: 'Done', status: 'ready', running: [] })
   f.tickets['824'] = { ...(f.tickets['824'] as object), stage: 'done', status: 'ready', commit: 'abc1234' }
   Object.assign(f.files, {
     '824.round0.json': at('11:39:59'),
@@ -689,6 +888,7 @@ test('Enter on a ticket shows its plan, findings by severity, fixes, change, han
 
 test('Enter on a ticket then on an agent, then back twice, returns to the same row', async ($, on) => {
   await start($, on, f => {
+    f.snap = claudeSpec(golden('mid-build'))
     f.files['824.review-spec.log'] = at('11:39:59')
     f.contents['824.review-spec.log'] = CLAUDE_LOG
   })
@@ -778,19 +978,18 @@ test('/ filters the tickets by id or name', async ($, on) => {
 
 test('a narrow pane drops cost, then tokens, then the context bar, then the model; names stay', async ($, on) => {
   await start($, on, f => {
-    f.files['824.review-spec.log'] = at('11:39:59')
-    f.contents['824.review-spec.log'] = CLAUDE_LOG
-    f.contents['824.implement.json'] = JSON.stringify({ usage: { tool: 'claude', inputTokens: 30000, outputTokens: 10000, costUsd: 0.25 } })
+    f.snap = golden('streams')
+    Object.assign(tk(f.snap, '824').steps.find(x => x.name === 'implement')!, { tokens: 40000, costUsd: 0.25 })
   })
   const width = async (cols: number) => {
     const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: cols }, surface: 'terminal' })
-    const got = { strip: (await text(ui, /✔ implement/)) ?? '', agent: (await text(ui, /● review-spec · /)) ?? '' }
+    const got = { strip: (await text(ui, /✔ implement 4m19s/)) ?? '', agent: (await text(ui, /● review-spec · /)) ?? '' }
     await ui.unmount()
     return got
   }
   let got = await width(160)
   expect(got.strip).toMatch(/implement 4m19s \(40k tok · \$0\.25\)/)
-  expect(got.agent).toMatch(/claude claude-opus-5-5 · .* · ctx ▓▓▓░░ 62%/)
+  expect(got.agent).toMatch(/claude claude-haiku-5-5 · .* · ctx 28k/)
   got = await width(105)
   expect(got.strip).toMatch(/implement 4m19s \(40k tok\)/)
   got = await width(95)
@@ -798,9 +997,9 @@ test('a narrow pane drops cost, then tokens, then the context bar, then the mode
   expect(got.agent).toMatch(/ctx/)
   got = await width(85)
   expect(got.agent).not.toMatch(/ctx/)
-  expect(got.agent).toMatch(/claude-opus-5-5/)
+  expect(got.agent).toMatch(/claude-haiku-5-5/)
   got = await width(75)
-  expect(got.agent).toMatch(/review-spec · claude · 2s · Bash pytest/)
+  expect(got.agent).toMatch(/review-spec · claude · 2s · answering/)
 })
 
 // Escape reaches the pane through a key hook the test kit cannot raise: its rule is tested here.
@@ -831,6 +1030,7 @@ test('Escape undoes one layer at a time, help, filter field, screen, filter, the
 
 test('an open agent is read again only when its files change', async ($, on) => {
   const clock = await start($, on, f => {
+    f.snap = claudeSpec(golden('mid-build'))
     f.files['824.review-spec.log'] = at('11:39:59')
     f.contents['824.review-spec.log'] = CLAUDE_LOG
   })
@@ -872,18 +1072,16 @@ test('the run already going when the session starts does not open the pane', asy
 
 test('a stopped run that is resumed opens the pane again', async ($, on) => {
   const clock = await start($, on, f => {
-    f.beatAgeMs = 60_000
-    f.pidAlive = false
+    f.snap = golden('stopped')
   })
   await clock.advance(5000)
   expect(opens).toBe(0) // stopped: nothing started
-  fx.beatAgeMs = 1000
-  fx.pidAlive = true // run --resume
+  write({ ...golden('mid-build'), writtenAtMs: START + 5000 }) // run --resume
   await clock.advance(5000)
   expect(opens).toBe(1)
 })
 
-// --- actions, the one-line band, and the factory screens (PNL-7, PNL-8, PNL-9) ----------------
+// --- actions, the one-line band, and the factory screens -----------------------------------
 
 test('stopping the run or one ticket asks, then runs the stop command', async ($, on) => {
   await start($, on)
@@ -906,9 +1104,8 @@ test('stopping the run or one ticket asks, then runs the stop command', async ($
 
 test('a stopped run resumes, and a failed handoff retries, after a second press', async ($, on) => {
   await start($, on, f => {
-    f.beatAgeMs = 60_000
-    f.pidAlive = false
-    f.tickets['824'] = { ref: '#824', name: 'Show runs without reading their payload', stage: 'handoff', why: 'handoff failed: checks', risk: 'high' }
+    f.snap = golden('stopped')
+    Object.assign(tk(f.snap, '824'), { stage: 'handoff', phase: 'Handoff', why: 'handoff failed: checks' })
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'key-resume' })
@@ -924,8 +1121,7 @@ test('a stopped run resumes, and a failed handoff retries, after a second press'
 
 test('a planned run builds after a second press', async ($, on) => {
   await start($, on, f => {
-    f.planOnly = true
-    f.finished = '2026-10-27T11:39:00'
+    f.snap = { ...golden('finished'), planOnly: true }
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'key-build' })
@@ -936,7 +1132,7 @@ test('a planned run builds after a second press', async ($, on) => {
 
 test('mark ready confirms, then marks the ticket', async ($, on) => {
   await start($, on, f => {
-    f.tickets['824'] = { ref: '#824', name: 'Show runs without reading their payload', stage: 'done', status: 'needs-human', why: 'a reviewer disagreed' }
+    Object.assign(tk(f.snap!, '824'), { stage: 'done', phase: 'Done', status: 'needs-human', why: 'a reviewer disagreed', running: [] })
     f.cli['mark 824 ready'] = { stdout: '824 -> ready\n' }
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -1021,6 +1217,7 @@ test('runs lists past runs and opens one', async ($, on) => {
           { name: 'run.json', mtimeMs: t0 },
           { name: '1.plan.json', mtimeMs: t0, body: JSON.stringify({ usage: { costUsd: 1.5 } }) },
         ],
+        snap: { ...golden('finished'), runId: '20261027-100000' },
       },
     ]
   })
@@ -1036,7 +1233,7 @@ test('runs lists past runs and opens one', async ($, on) => {
 
 test('a stopped ticket is marked stopped', async ($, on) => {
   await start($, on, f => {
-    f.tickets['827'] = { ref: '#827', name: 'Archive runs', stage: 'stopped', status: 'stopped', why: 'the run was stopped' }
+    Object.assign(tk(f.snap!, '827'), { stage: 'stopped', phase: 'Done', status: 'stopped', why: 'the run was stopped', steps: [] })
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await text(ui, /#827/)).toMatch(/■ #827 Archive runs/)
@@ -1046,7 +1243,7 @@ test('a stopped ticket is marked stopped', async ($, on) => {
 
 test('one row of band is a single line, and it warns when a ticket needs you', async ($, on) => {
   await start($, on, f => {
-    f.tickets['826'] = { ref: '#826', name: 'Export runs', stage: 'done', status: 'needs-human', why: 'overlaps #824 on runs.ts' }
+    f.snap = needs826(f.snap!)
   })
   const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
   const line = await text(band, /supersprint/)
@@ -1067,12 +1264,12 @@ test('one row of band for a plain running run is in the running colour', async (
 test('a ticket that comes to need you, and a run that finishes, are notified once each', async ($, on) => {
   const clock = await start($, on)
   expect(notes).toEqual([])
-  fx.tickets['826'] = { ref: '#826', name: 'Export runs', stage: 'done', status: 'needs-human', why: 'overlaps #824 on runs.ts' }
+  write(needs826(golden('mid-build')))
   await clock.advance(1000)
   expect(notes).toEqual(['#826 needs you'])
   await clock.advance(1000)
   expect(notes).toEqual(['#826 needs you'])
-  fx.finished = '2026-10-27T11:41:00'
+  write(finished(needs826(golden('mid-build')), at('11:40:03'), '11:40'))
   await clock.advance(5000)
   expect(notes).toEqual(['#826 needs you', 'Run 20261027-113232 finished · 1 ready · 1 needs you'])
   await clock.advance(5000)
@@ -1081,33 +1278,14 @@ test('a ticket that comes to need you, and a run that finishes, are notified onc
 
 test('a ticket that already needs you when the session starts is not announced', async ($, on) => {
   await start($, on, f => {
-    f.tickets['826'] = { ref: '#826', name: 'Export runs', stage: 'done', status: 'needs-human', why: 'overlaps #824 on runs.ts' }
+    f.snap = needs826(f.snap!)
   })
   expect(notes).toEqual([])
 })
 
-test('the time left is the longest open ticket, from the median stage durations', async ($, on) => {
+test('the time left is the run model\'s estimate', async ($, on) => {
   await start($, on, f => {
-    const base = Date.parse('2026-10-26T10:00:00Z')
-    const file = (name: string, ms: number) => ({ name, mtimeMs: base + ms })
-    f.history = [
-      {
-        id: '20261026-100000',
-        started: '2026-10-26T10:00:00',
-        finished: '2026-10-26T11:00:00',
-        mtimeMs: base,
-        files: [
-          file('9.plan.prompt.md', 0),
-          file('9.plan.json', 60_000),
-          file('9.implement.prompt.md', 60_000),
-          file('9.implement.json', 180_000),
-          file('9.review-spec.prompt.md', 180_000),
-          file('9.review-spec.json', 360_000),
-          file('9.handoff.prompt.md', 360_000),
-          file('9.handoff.json', 390_000),
-        ],
-      },
-    ]
+    f.snap = golden('history')
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await text(ui, /run 20261027-113232/)).toMatch(/~6m30s left/)
@@ -1123,26 +1301,23 @@ test('a finished run older than half an hour leaves the band', async ($, on) => 
     return <Text>engine band</Text>
   })
   await start($, on, f => {
-    f.finished = '2026-10-27T11:00:00'
-    f.now = at('12:00:00')
+    f.snap = golden('finished') // finished 11:40
+    f.now = at('12:20:00')
   })
   const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
   expect((await band.find({ type: 'Text' }))?.text).toBe('engine band')
   await band.unmount()
 })
 
-const NEEDS_826 = { ref: '#826', name: 'Export runs', stage: 'done', status: 'needs-human', why: 'overlaps #824 on runs.ts' }
 const bandLine = async (band: any) => (await band.find({ type: 'Text', text: /supersprint/ })) as { text: string; props: Record<string, unknown> } | undefined
 
 test('one row of band for a finished run says finished and what it came to, with no empty field', async ($, on) => {
   await start($, on, f => {
-    f.finished = '2026-10-27T11:39:59'
-    f.tickets['824'] = { ...f.tickets['824'], stage: 'done', status: 'needs-human', why: 'still failing review after 2 fix round(s)' }
-    f.tickets['827'] = { ...f.tickets['827'], stage: 'done', status: 'deferred', why: 'waits on #824, which did not finish ready' }
+    f.snap = golden('finished')
   })
   const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
   const line = await bandLine(band)
-  expect(line?.text).toMatch(/^supersprint ▓+░* \d+\/\d+ · finished · 1 ready · 1 needs you · 2 deferred · 7m27s$/)
+  expect(line?.text).toMatch(/^supersprint ▓+░* \d+\/\d+ · finished · 1 ready · 1 needs you · 2 deferred · 7m28s$/)
   expect(line?.text).not.toMatch(/·\s+·/)
   expect(line?.props.color).toBe('warning') // a ticket needs the person
   await band.unmount()
@@ -1150,11 +1325,12 @@ test('one row of band for a finished run says finished and what it came to, with
 
 test('one row of band names a quiet run in the warning colour', async ($, on) => {
   await start($, on, f => {
-    f.now = at('12:00:00')
+    f.snap = golden('quiet')
+    f.now = f.snap.nowMs
   })
   const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
   const line = await bandLine(band)
-  expect(line?.text).toMatch(/ · quiet for 20m · /)
+  expect(line?.text).toMatch(/ · quiet for 11m · /)
   expect(line?.text).not.toMatch(/agents may still be working/)
   expect(line?.props.color).toBe('warning')
   await band.unmount()
@@ -1162,9 +1338,7 @@ test('one row of band names a quiet run in the warning colour', async ($, on) =>
 
 test('one row of band names a stopped run and how to resume it, in the error colour', async ($, on) => {
   await start($, on, f => {
-    f.beatAgeMs = 60_000
-    f.pidAlive = false
-    f.tickets['826'] = NEEDS_826 // stopped wins over needs-you: error, not warning
+    f.snap = needs826(golden('stopped')) // stopped wins over needs-you: error, not warning
   })
   const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
   const line = await bandLine(band)
@@ -1176,32 +1350,12 @@ test('one row of band names a stopped run and how to resume it, in the error col
 
 test('a narrow one-line band puts the state and needs-you first, so the time left is cut first', async ($, on) => {
   await start($, on, f => {
-    f.now = at('12:00:00')
-    f.tickets['826'] = NEEDS_826
-    const base = Date.parse('2026-10-26T10:00:00Z')
-    const file = (name: string, ms: number) => ({ name, mtimeMs: base + ms })
-    f.history = [
-      {
-        id: '20261026-100000',
-        started: '2026-10-26T10:00:00',
-        finished: '2026-10-26T11:00:00',
-        mtimeMs: base,
-        files: [
-          file('9.plan.prompt.md', 0),
-          file('9.plan.json', 60_000),
-          file('9.implement.prompt.md', 60_000),
-          file('9.implement.json', 180_000),
-          file('9.review-spec.prompt.md', 180_000),
-          file('9.review-spec.json', 360_000),
-          file('9.handoff.prompt.md', 360_000),
-          file('9.handoff.json', 390_000),
-        ],
-      },
-    ]
+    f.snap = { ...needs826(golden('quiet')), estimateMs: 390_000 }
+    f.now = f.snap.nowMs
   })
   const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
   const line = await bandLine(band)
-  expect(line?.text).toMatch(/^supersprint ▓+░* \d+\/\d+ · quiet for 20m · 1 needs you · 27m28s · ~\S+ left$/)
+  expect(line?.text).toMatch(/^supersprint ▓+░* \d+\/\d+ · quiet for 11m · 1 needs you · 18m28s · ~\S+ left$/)
   expect(line?.props.wrap).toBe('truncate-end')
   await band.unmount()
 })
@@ -1216,6 +1370,7 @@ test('a past run open in the pane leaves the band and the notifications on the n
         finished: '2026-10-27T10:20:00',
         mtimeMs: t0,
         files: [{ name: 'run.json', mtimeMs: t0 }],
+        snap: { ...golden('finished'), runId: '20261027-100000' },
       },
     ]
   })
@@ -1225,7 +1380,7 @@ test('a past run open in the pane leaves the band and the notifications on the n
   expect(await text(ui, /run 20261027-100000/)).toMatch(/finished/)
   const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
   expect((await bandLine(band))?.text).toMatch(/#824 review-correctness/)
-  fx.tickets['826'] = NEEDS_826
+  write(needs826(golden('mid-build')))
   await clock.advance(1000)
   expect(notes).toEqual(['#826 needs you'])
   expect(await text(ui, /run 20261027-100000/)).toMatch(/finished/) // the pane still shows the past run
@@ -1236,7 +1391,7 @@ test('a past run open in the pane leaves the band and the notifications on the n
 
 test('a reload repeats no announcement, and announces what changed while it reloaded', async ($, on) => {
   const clock = await start($, on)
-  fx.tickets['826'] = NEEDS_826 // happens while the panel reloads: no tick sees it
+  write(needs826(golden('mid-build'))) // happens while the panel reloads: no tick sees it
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   expect(notes).toEqual(['#826 needs you'])
   await clock.advance(1000)
@@ -1244,7 +1399,7 @@ test('a reload repeats no announcement, and announces what changed while it relo
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   await clock.advance(1000)
   expect(notes).toEqual(['#826 needs you'])
-  fx.finished = '2026-10-27T11:41:00'
+  write(finished(needs826(golden('mid-build')), at('11:40:02'), '11:40'))
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
   expect(notes).toEqual(['#826 needs you', 'Run 20261027-113232 finished · 1 ready · 1 needs you'])
@@ -1255,7 +1410,7 @@ test('a run that starts while the session watches announces a ticket that needs 
     f.hasRun = false
   })
   fx.hasRun = true
-  fx.tickets['826'] = NEEDS_826
+  fx.snap = needs826(golden('mid-build'))
   await clock.advance(5000)
   expect(notes).toEqual(['#826 needs you'])
   await clock.advance(5000)
@@ -1264,7 +1419,7 @@ test('a run that starts while the session watches announces a ticket that needs 
 
 test('a refresh that finds no run for a moment does not announce the same tickets again', async ($, on) => {
   const clock = await start($, on)
-  fx.tickets['826'] = NEEDS_826
+  write(needs826(golden('mid-build')))
   await clock.advance(1000)
   expect(notes).toEqual(['#826 needs you'])
   fx.hasRun = false // the run folder could not be read, once

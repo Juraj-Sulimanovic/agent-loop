@@ -6,12 +6,13 @@ import type { Announced, Nav, NavItem, Place, Snapshot } from '../types'
 import { actionById, type ActionCtx } from './actions'
 import { back, boardKey, EMPTY, escaped, focused, kindOf, moved, opened, rows, screen, shipKey, top } from './nav'
 import { forget, load, loadDetail, loadFactory } from './reader'
-import { band, countsText, pane } from './views'
+import { band, pane } from './views'
 import type { Act } from './views'
 
-// A live view of the newest supersprint run in this project. reader.ts turns the run folder into a
-// snapshot, and the opened ticket or agent into its detail; nav.ts says what the keys do; views.tsx
-// draws it. This module keeps that state, refreshes it, and hooks the band, the pane and its keys.
+// A live view of the newest supersprint run in this project. reader.ts reads the run model's
+// snapshot (the runner's snapshot.json, or the CLI) and turns the opened ticket or agent into its
+// detail; nav.ts says what the keys do; views.tsx draws it. This module keeps that state, refreshes
+// it, and hooks the band, the pane and its keys.
 
 const PANE = 'supersprint'
 const TICK_MS = 1000 // a live run refreshes every second: only what changed is read again
@@ -19,8 +20,8 @@ const IDLE_MS = 5000 // a finished or stopped run, or none, every five
 const BAND_AFTER_MS = 30 * 60 * 1000 // the band shows a finished or stopped run this long, then makes way
 
 // Change a tag when its value changes shape: it declines what an earlier version stored.
-const snapshot = atom({ plugin: 'supersprint', key: 'snapshot' } as const, null, { shape: 'snapshot-7' }) // the run the pane shows
-const newest = atom({ plugin: 'supersprint', key: 'newest' } as const, null, { shape: 'newest-1' }) // the live run: band and notifications
+const snapshot = atom({ plugin: 'supersprint', key: 'snapshot' } as const, null, { shape: 'snapshot-8' }) // the run the pane shows
+const newest = atom({ plugin: 'supersprint', key: 'newest' } as const, null, { shape: 'newest-2' }) // the live run: band and notifications
 const announced = atom({ plugin: 'supersprint', key: 'announced' } as const, null, { shape: 'announced-1' })
 const nav = atom({ plugin: 'supersprint', key: 'nav' } as const, EMPTY, { shape: 'nav-2' })
 const detail = atom({ plugin: 'supersprint', key: 'detail' } as const, null, { shape: 'detail-1' })
@@ -42,8 +43,8 @@ async function refreshDetail($: EngineInterface) {
 }
 
 // Two snapshots: the newest run, which the band and the notifications follow, and the run the pane
-// shows. They are the same read unless a past run is open; a past run is finished, so the reader's
-// caches make reading it again cheap.
+// shows. They are the same read unless a past run is open; a past run is finished, so its snapshot
+// file does not change and costs one stat a tick.
 async function refresh($: EngineInterface, force: boolean) {
   const before = await read($, newest)
   const now = await $.clock.now()
@@ -79,7 +80,7 @@ async function refreshFactory($: EngineInterface, force = false) {
 // announce what was already true.
 async function notify($: EngineInterface, next: Snapshot | null) {
   const before = await read($, announced)
-  // A read that finds no run mid-session (run.json caught mid-write after a reload) keeps the
+  // A read that finds no run mid-session (a run folder caught mid-write after a reload) keeps the
   // record: dropping it would announce the same run's tickets again on the next tick.
   if (!next && before !== null) return
   const now: Announced = {
@@ -103,7 +104,7 @@ async function notify($: EngineInterface, next: Snapshot | null) {
     const names = fresh.map(id => next.tickets.find(t => t.id === id)?.ref ?? `#${id}`)
     await $.ui.notify(`${names.join(', ')} ${fresh.length === 1 ? 'needs' : 'need'} you`)
   }
-  if (now.finished && !prev.finished) await $.ui.notify([`Run ${next.runId} finished`, countsText(next)].filter(Boolean).join(' · '))
+  if (now.finished && !prev.finished) await $.ui.notify([`Run ${next.runId} finished`, next.countsText].filter(Boolean).join(' · '))
 }
 
 // The run seen at the last refresh; undefined until the session's first look.

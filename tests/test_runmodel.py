@@ -1,8 +1,9 @@
 """The run model: the snapshot of a run folder, the activity parser, and the `snapshot` command
 against golden files.
 
-The cases are the panel run reader's, one for one (panel/hooks/register.test.tsx), asserted on
-the snapshot instead of on the drawn pane.
+The run model is the only reader of a run folder's meaning: the panel reads its snapshot. The
+panel's tests (panel/hooks/register.test.tsx) are fed the golden files, through
+panel/hooks/goldens.test-data.ts; the reading of the folder itself is tested here.
 
     python3 -m unittest discover -s tests
     UPDATE_GOLDEN=1 python3 -m unittest tests.test_runmodel   # write the golden files again
@@ -31,6 +32,20 @@ import supersprint as al  # noqa: E402
 from runcase import fixture, ms, recorded, stream_log  # noqa: E402
 
 GOLDEN_CASES = ("mid-build", "finished", "stopped", "quiet", "streams", "history", "legacy")
+ROOT = Path(__file__).resolve().parent.parent
+# The goldens as code, for the panel's tests: its test kit imports nothing but code.
+PANEL_GOLDENS = ROOT / "panel" / "hooks" / "goldens.test-data.ts"
+
+
+def panel_goldens() -> str:
+    """panel/hooks/goldens.test-data.ts, from the golden files."""
+    body = json.dumps({name: json.loads((runcase.GOLDEN / f"{name}.json").read_text(encoding="utf-8")) for name in GOLDEN_CASES},
+                      indent=2, ensure_ascii=False)
+    return ("// The run model's golden snapshots (tests/golden/snapshot), for the panel's tests: the test kit\n"
+            "// imports only code. Written with the goldens by `UPDATE_GOLDEN=1 python3 -m unittest\n"
+            "// tests.test_runmodel`, and checked against them there. Do not edit by hand.\n\n"
+            "import type { Snapshot } from '../types'\n\n"
+            f"export const GOLDEN: Record<string, Snapshot> = {body}\n")
 
 
 def claude_call(name: str, inp: dict, context: int) -> dict:
@@ -464,10 +479,25 @@ class GoldenTest(Base):
                     golden.write_text(printed)
                 self.assertEqual(json.loads(printed), json.loads(golden.read_text()))
                 self.assertEqual(printed, golden.read_text())
+        if os.environ.get("UPDATE_GOLDEN"):
+            PANEL_GOLDENS.write_text(panel_goldens(), encoding="utf-8")
 
     def test_every_case_has_a_golden_file(self):
         self.assertEqual(sorted(p.stem for p in runcase.CASES.glob("*.json")), sorted(GOLDEN_CASES))
         self.assertEqual(sorted(p.stem for p in runcase.GOLDEN.glob("*.json")), sorted(GOLDEN_CASES))
+
+
+class PanelTest(unittest.TestCase):
+    """The panel reads the snapshot and builds none of it: it must know this shape, and its tests
+    are fed these goldens."""
+
+    def test_the_panel_reads_the_shape_the_run_model_writes(self):
+        reader = (ROOT / "panel" / "hooks" / "reader.ts").read_text(encoding="utf-8")
+        self.assertIn(f"SHAPE = '{runmodel.SHAPE}'", reader, "bump the panel's SHAPE in panel/hooks/reader.ts with runmodel.SHAPE")
+
+    def test_the_panel_tests_are_fed_the_golden_files(self):
+        self.assertEqual(PANEL_GOLDENS.read_text(encoding="utf-8"), panel_goldens(),
+                         "write it again: UPDATE_GOLDEN=1 python3 -m unittest tests.test_runmodel")
 
 
 if __name__ == "__main__":

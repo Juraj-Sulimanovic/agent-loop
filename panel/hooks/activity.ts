@@ -1,6 +1,7 @@
 import type { FeedLine } from '../types'
 
-// The activity parser: what a running agent is doing, from the tail of its streamed log.
+// The activity parser, for the agent drill-down: what an agent did and said, from its streamed log.
+// (The run screen's agent rows come from the run model's snapshot.)
 //
 // The runner writes <ticket>.<label>.log as `$ <command>`, `--- stdout`, one JSON event per line
 // while the agent runs, then `--- stderr` when it ends. Each tool streams its own event format.
@@ -198,15 +199,4 @@ export function feed(tool: string | undefined, evs: Event[]): FeedLine[] {
   } catch {
     return []
   }
-}
-
-// Context windows of models no finished agent of the run has reported one for. Only figures a
-// tool reported in a real run: a wrong window is worse than no bar.
-const WINDOWS: Record<string, number> = {
-  'claude-opus-5-5': 1_000_000,
-}
-
-export function windowOf(model: string | undefined, learned: Map<string, number>): number | undefined {
-  if (!model) return undefined
-  return learned.get(model) ?? WINDOWS[model]
 }

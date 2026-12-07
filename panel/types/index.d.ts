@@ -15,8 +15,8 @@ export type Step = {
   costUsd?: number
 }
 
-// An agent call that has started and not answered. What it does comes from its streamed log;
-// a tool that streams nothing readable leaves only the label, the tool and the time.
+// An agent call that has started and not answered. What it does comes from its streamed log (the
+// run model reads it); a tool that streams nothing readable leaves only the label, the tool and the time.
 export type RunningAgent = {
   label: string
   startMs: number
@@ -46,11 +46,15 @@ export type TicketRow = {
 
 export type PhaseCount = { name: Phase; done: number; total: number }
 
-// The runner's liveness rules (runner.liveness): finished > stopped (stale heartbeat and the
-// runner's pid gone) > quiet (alive, nothing written for 10 min) > running.
+// The run model's liveness rules: finished > stopped (stale heartbeat and the runner's pid gone)
+// > quiet (alive, nothing written for 10 min) > running.
 export type Liveness = 'running' | 'quiet' | 'stopped' | 'finished'
 
+// The run snapshot the runner writes to <run>/snapshot.json and `supersprint.py snapshot` prints
+// (scripts/runmodel.py). The panel reads it and builds none of it; its keys and wording are the
+// run model's.
 export type Snapshot = {
+  shape: string // 'run-snapshot-1': a shape the panel does not know is declined, never misread
   runId: string
   liveness: Liveness
   planOnly: boolean // a --plan run: the build has not started
@@ -66,6 +70,11 @@ export type Snapshot = {
   usage: Usage // the finished agents of the run, summed
   estimateMs: number | null // time left, from the median stage durations of recent finished runs; null with no history
   log: string[]
+  writtenAtMs: number // when the runner wrote it, or the CLI built it
+  pid?: number // the runner's process, when known
+  countsText: string // "1 ready · 1 needs you · 2 deferred", zero parts left out
+  livenessLabel: string // "running", "quiet for 11m (agents may still be working)", "stopped · resume: …", "finished 11:40 · …"
+  quietMinutes?: number // only while quiet: whole minutes since the last change
 }
 
 // --- navigation (kept in session state, so a reload keeps the person's place) ---
