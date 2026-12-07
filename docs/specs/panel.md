@@ -239,6 +239,9 @@ usage per finished agent, a liveness signal, and a stop command.
     needs confirmation, and the CLI call or prompt it runs. Views and the help overlay both read the
     table, so keys and help never drift apart.
 - The snapshot shape is versioned (the existing `shape` mechanism), bumped whenever it changes.
+- Note: the runner now also writes the run snapshot itself, to `snapshot.json` in the run folder
+  (`scripts/runmodel.py`, the same rules as the run reader, printed by `supersprint.py snapshot`).
+  The panel still reads the run folder with its own reader until it switches to that file.
 
 ### Refresh
 

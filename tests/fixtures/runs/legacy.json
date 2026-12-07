@@ -1,0 +1,39 @@
+{
+  "about": "a run from an older runner under the agent-loop state folder: created only, no pid, no heartbeat, no snapshot file",
+  "base": "empty",
+  "state": ".agent-loop",
+  "now": "2026-10-27T12:30:00",
+  "heartbeatAgeMs": null,
+  "pidAlive": false,
+  "run": {
+    "id": "20261027-113232",
+    "created": "2026-10-27T11:32:32",
+    "agents": {
+      "default": "claude"
+    },
+    "prepared": [
+      {
+        "id": "824",
+        "worktree": "/w/824"
+      }
+    ],
+    "tickets": {
+      "824": {
+        "ref": "#824",
+        "name": "Show runs without reading their payload",
+        "stage": "implement"
+      }
+    }
+  },
+  "files": {
+    "824.plan.prompt.md": "2026-10-27T11:32:32",
+    "824.plan.json": "2026-10-27T11:33:40",
+    "824.implement.prompt.md": "2026-10-27T11:33:41",
+    "run.json": "2026-10-27T11:33:41",
+    "log.txt": "2026-10-27T11:33:41"
+  },
+  "log": [
+    "2026-10-27T11:32:32 run 20261027-113232: 1 ticket(s)",
+    "2026-10-27T11:33:41 #824 implement (claude)"
+  ]
+}

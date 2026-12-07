@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import sys
 import unittest
 from pathlib import Path
 
@@ -42,6 +44,23 @@ class PackagingTest(unittest.TestCase):
             text = (skill / "SKILL.md").read_text()
             self.assertTrue(text.startswith(f"---\nname: {skill.name}\n"), skill.name)
             self.assertIn("\ndescription: ", text.split("\n---", 1)[0])
+
+    def test_the_scripts_need_no_python_packages(self):
+        """Every script imports only the standard library and its sibling scripts."""
+        scripts = ROOT / "scripts"
+        siblings = {p.stem for p in scripts.glob("*.py")}
+        for path in scripts.glob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text())):
+                if isinstance(node, ast.Import):
+                    names = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and not node.level:
+                    names = [node.module or ""]
+                else:
+                    continue
+                for name in names:
+                    top = name.split(".")[0]
+                    self.assertTrue(top in sys.stdlib_module_names or top in siblings or top == "__future__",
+                                    f"{path.name} imports {name}")
 
 
 if __name__ == "__main__":

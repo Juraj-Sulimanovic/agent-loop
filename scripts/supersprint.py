@@ -1697,6 +1697,28 @@ def cmd_status(a) -> None:
         print(runner.status_text(state))
 
 
+def cmd_snapshot(a) -> None:
+    """The run's snapshot as JSON (runmodel): the newest run by default. The runner's file when it
+    has one, brought up to now; built on demand otherwise."""
+    import runmodel
+    p = require_project(a.config)
+    d = runs_dir(p)
+    runs = [x.name for x in sorted((x for x in d.iterdir() if (x / "run.json").is_file()) if d.is_dir() else [],
+                                   key=lambda x: (x / "run.json").stat().st_mtime)]  # newest last, whatever the names
+    if not runs:
+        raise SystemExit("No runs yet.")
+    run_id = a.run or runs[-1]
+    if not (d / run_id / "run.json").is_file():
+        raise SystemExit(f"No run {run_id}; runs: {', '.join(runs[-5:])}")
+    snap = runmodel.read(d / run_id, runmodel.clock())
+    if snap is None:
+        raise SystemExit(f"Run {run_id} cannot be read: its run.json is damaged.")
+    try:
+        print(json.dumps(snap, indent=2, ensure_ascii=False))
+    except UnicodeEncodeError:  # a stdout that is not UTF-8: the same JSON, escaped
+        print(json.dumps(snap, indent=2))
+
+
 def cmd_handoffs(a) -> None:
     p = require_project(a.config)
     notes = [h for h in handoffs(p) if not a.status or h.get("status") == a.status]
@@ -1843,6 +1865,9 @@ def main(argv: list[str] | None = None) -> None:
     x.add_argument("--squash", action="store_true", help="the user confirmed: squash a ticket with more than one commit into one")
     x.set_defaults(fn=cmd_stack)
     x = sub.add_parser("status"); x.add_argument("run", nargs="?"); x.add_argument("--json", action="store_true"); x.set_defaults(fn=cmd_status)
+    x = sub.add_parser("snapshot", help="the run's snapshot as JSON: phases, tickets, agents, usage, liveness")
+    x.add_argument("run", nargs="?"); x.add_argument("--json", action="store_true", help="the default; accepted for symmetry with status")
+    x.set_defaults(fn=cmd_snapshot)
     x = sub.add_parser("handoffs"); x.add_argument("--status"); x.set_defaults(fn=cmd_handoffs)
     x = sub.add_parser("mark"); x.add_argument("id"); x.add_argument("status", choices=["ready", "needs-human", "shipped"]); x.add_argument("--pr"); x.set_defaults(fn=cmd_mark)
     x = sub.add_parser("findings"); x.add_argument("--runs", type=int, default=10); x.add_argument("--json", action="store_true")

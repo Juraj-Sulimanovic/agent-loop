@@ -1,0 +1,84 @@
+{
+  "shape": "run-snapshot-1",
+  "runId": "20261027-113232",
+  "liveness": "stopped",
+  "planOnly": false,
+  "startedMs": 1793100752000,
+  "lastChangeMs": 1793100821000,
+  "finishedMs": null,
+  "nowMs": 1793100821000,
+  "tools": "default=claude",
+  "phases": [
+    {
+      "name": "Plan",
+      "done": 1,
+      "total": 1
+    },
+    {
+      "name": "Build",
+      "done": 0,
+      "total": 1
+    },
+    {
+      "name": "Review",
+      "done": 0,
+      "total": 1
+    },
+    {
+      "name": "Handoff",
+      "done": 0,
+      "total": 1
+    }
+  ],
+  "progress": {
+    "done": 1,
+    "total": 4
+  },
+  "counts": {
+    "ready": 0,
+    "needsHuman": 0,
+    "deferred": 0
+  },
+  "tickets": [
+    {
+      "id": "824",
+      "ref": "#824",
+      "name": "Show runs without reading their payload",
+      "phase": "Build",
+      "stage": "implement",
+      "status": "",
+      "rounds": 0,
+      "risk": "normal",
+      "why": "",
+      "running": [],
+      "steps": [
+        {
+          "name": "plan",
+          "state": "done",
+          "startMs": 1793100752000,
+          "endMs": 1793100820000
+        },
+        {
+          "name": "implement",
+          "state": "failed",
+          "startMs": 1793100821000,
+          "endMs": 1793100821000
+        }
+      ],
+      "diff": "3 files +120 −4, 1 new"
+    }
+  ],
+  "usage": {
+    "tokens": 0,
+    "costUsd": null,
+    "agents": 0
+  },
+  "estimateMs": null,
+  "log": [
+    "11:32:32 run 20261027-113232: 1 ticket(s)",
+    "11:33:41 #824 implement (claude)"
+  ],
+  "writtenAtMs": 1793104200000,
+  "countsText": "",
+  "livenessLabel": "stopped · resume: supersprint.py run --resume 20261027-113232 --detach"
+}

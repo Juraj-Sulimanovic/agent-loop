@@ -1,0 +1,178 @@
+"""Run folders for the run-model tests, built from a case: a dict (or a JSON file under
+tests/fixtures/runs/) that names each file with its mtime and contents, the clock, the heartbeat's
+age and whether the runner's pid is alive.
+
+Times are local ISO seconds, as the runner writes them, read in UTC: `pinned_utc()` pins the zone
+so the epoch milliseconds, and the HH:MM in the labels, are the same on every machine.
+"""
+
+from __future__ import annotations
+
+import calendar
+import contextlib
+import copy
+import json
+import os
+import time
+from pathlib import Path
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+CASES = FIXTURES / "runs"
+GOLDEN = Path(__file__).resolve().parent / "golden" / "snapshot"
+RUN_ID = "20261027-113232"
+
+SHORTSTAT = " 3 files changed, 120 insertions(+), 4 deletions(-)\n"  # what git diff --shortstat prints in a worktree
+UNTRACKED = "app/new.py\n"
+
+
+def ms(when) -> int:
+    """Epoch ms of a local ISO time, read as UTC (see pinned_utc); an int passes through."""
+    if isinstance(when, int):
+        return when
+    return calendar.timegm(time.strptime(when, "%Y-%m-%dT%H:%M:%S")) * 1000
+
+
+@contextlib.contextmanager
+def pinned_utc():
+    before = os.environ.get("TZ")
+    os.environ["TZ"] = "UTC"
+    time.tzset()
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = before
+        time.tzset()
+
+
+def fake_git(argv: list[str]) -> tuple[int, str]:
+    if "--shortstat" in argv:
+        return 0, SHORTSTAT
+    if "ls-files" in argv:
+        return 0, UNTRACKED
+    return 1, ""
+
+
+def stream_log(command: str, events: list) -> str:
+    """An agent log as the runner writes it: the command, then one JSON event per line."""
+    return f"$ {command}\n--- stdout\n" + "".join(json.dumps(e) + "\n" for e in events)
+
+
+def recorded(command: str, fixture: str) -> str:
+    """An agent log around a recorded stream from tests/fixtures."""
+    return f"$ {command}\n--- stdout\n" + (FIXTURES / fixture).read_text()
+
+
+def fixture() -> dict:
+    """A run mid-build: #824 has two reviewers running, #825 is ready, #826 was deferred and #827
+    waits for #824. The panel tests' fixture, one for one; each test changes what it needs."""
+    return {
+        "now": "2026-10-27T11:40:00",
+        "state": ".supersprint",
+        "run": {
+            "id": RUN_ID,
+            "started": "2026-10-27T11:32:32",
+            "finished": None,
+            "pid": 4242,
+            "agents": {"default": "claude", "review": "codex"},
+            "prepared": [{"id": i, "worktree": f"/w/{i}", "branch": f"feat/{i}", "base": "origin/main"}
+                         for i in ("824", "825", "826", "827")],
+            "tickets": {
+                "824": {"ref": "#824", "name": "Show runs without reading their payload", "stage": "review-spec", "rounds": 1, "risk": "high"},
+                "825": {"ref": "#825", "name": "Filter runs", "stage": "done", "status": "ready"},
+                "826": {"ref": "#826", "name": "Export runs", "stage": "done", "status": "deferred", "why": "overlaps #824 on runs.ts"},
+                "827": {"ref": "#827", "name": "Archive runs", "stage": "waiting", "why": "waits for #824"},
+            },
+        },
+        "files": {
+            "824.plan.prompt.md": "2026-10-27T11:32:32",
+            "824.plan.json": "2026-10-27T11:33:40",
+            "824.implement.prompt.md": "2026-10-27T11:33:41",
+            "824.implement.json": "2026-10-27T11:38:00",
+            "824.review-spec.prompt.md": "2026-10-27T11:39:58",
+            "824.review-correctness.prompt.md": "2026-10-27T11:39:58",
+            "824.review-standards.prompt.md": "2026-10-27T11:39:58",
+            "824.review-standards.json": "2026-10-27T11:39:59",
+            "825.implement.prompt.md": "2026-10-27T11:33:41",
+            "825.implement.json": "2026-10-27T11:36:00",
+            "run.json": "2026-10-27T11:39:58",
+            "log.txt": "2026-10-27T11:39:58",
+        },
+        "log": [
+            "2026-10-27T11:32:32 run 20261027-113232: 4 ticket(s)",
+            "2026-10-27T11:33:40 #827: waits for #824",
+            "2026-10-27T11:39:58 #824 review-spec (codex)",
+            "2026-10-27T11:39:58 #824 review-correctness (codex)",
+        ],
+        "heartbeatAgeMs": 2000,
+        "pidAlive": True,
+        "contents": {"824.plan.json": json.dumps({"files": ["runs.ts", "api.ts", "runs.test.ts"]})},
+        "streams": {},
+        "history": [],
+    }
+
+
+def load_case(name: str) -> dict:
+    """A case file: the fixture with the case's keys applied. `tickets`, `runChanges` (into
+    run.json), `files`, `contents` and `streams` merge key by key, `logAppend` adds log lines, and
+    any other key replaces the fixture's. `"base": "empty"` starts with no files."""
+    raw = json.loads((CASES / f"{name}.json").read_text())
+    case = fixture()
+    if raw.get("base") == "empty":  # the case names every file itself
+        case["files"], case["contents"] = {}, {}
+    for key, value in raw.items():
+        if key == "tickets":
+            case["run"]["tickets"].update(value)
+        elif key == "runChanges":
+            case["run"].update(value)
+        elif key in ("files", "contents", "streams") and isinstance(value, dict):
+            case[key].update(value)
+        elif key == "logAppend":
+            case["log"] += value
+        else:
+            case[key] = value
+    return case
+
+
+def _write(path: Path, text: str, when) -> None:
+    path.write_text(text)
+    t = ms(when) * 1_000_000
+    os.utime(path, ns=(t, t))
+
+
+def materialize(case: dict, root: Path) -> Path:
+    """Write the case's state folder under `root`; returns the run folder. Call inside pinned_utc()."""
+    case = copy.deepcopy(case)
+    state = root / case.get("state", ".supersprint")
+    runs = state / "runs"
+    run_dir = runs / case["run"].get("id", RUN_ID)
+    run_dir.mkdir(parents=True)
+    (state / "config.json").write_text(json.dumps({"tracker": {"type": "file"}}))
+    now = ms(case["now"])
+    for name, when in case["files"].items():
+        if name == "run.json":
+            text = json.dumps(case["run"])
+        elif name == "log.txt":
+            text = "".join(line + "\n" for line in case["log"])
+        elif name in case.get("streams", {}):
+            s = case["streams"][name]
+            text = recorded(s["command"], s["fixture"])
+        else:
+            text = case["contents"].get(name, "x")
+        _write(run_dir / name, text, when)
+    if case.get("heartbeatAgeMs") is not None:
+        _write(run_dir / "heartbeat.json", "{}", now - case["heartbeatAgeMs"])
+    for past in case.get("history", []):
+        d = runs / past["id"]
+        d.mkdir()
+        _write(d / "run.json", json.dumps({"id": past["id"], "started": past["started"], "finished": past["finished"], "tickets": {}}),
+               past["mtime"])
+        for name, when in past["files"].items():
+            _write(d / name, past.get("contents", {}).get(name, "x"), when)
+        t = ms(past["mtime"]) * 1_000_000
+        os.utime(d, ns=(t, t))
+    t = ms(case.get("runMtime", "2026-10-27T11:40:00")) * 1_000_000
+    os.utime(run_dir, ns=(t, t))
+    return run_dir

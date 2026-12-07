@@ -467,10 +467,16 @@ class LoopTest(unittest.TestCase):
         self.assertFalse((run.dir / "1.implement.json").is_file())  # the killed stage is run again on resume
         self.assertTrue((run.dir / "1.plan.json").is_file())
         self.assertEqual(self.beat_threads(), [])
+        snap = self.snapshot(run)  # the last write says stopped, though this process is still alive
+        self.assertEqual(snap["liveness"], "stopped")
+        self.assertEqual([(t["status"], t["running"]) for t in snap["tickets"]], [("stopped", []), ("stopped", [])])
+        self.assertEqual(snap["livenessLabel"], "stopped · resume: supersprint.py run --resume r1 --detach")
+        self.assertEqual(self.snapshot_threads(), [])
         again = runner.Run.load(run.dir)
         done = self.execute(again, FakeAdapter())
         self.assertEqual(sorted(r["ref"] for r in done["ready"]), ["#1", "#3"])
         self.assertTrue(run.state().get("finished"))
+        self.assertEqual(self.snapshot(run)["liveness"], "finished")
 
     def test_stopping_one_ticket_lets_the_other_finish(self):
         run = self.make_run(["1", "3"])
@@ -507,6 +513,83 @@ class LoopTest(unittest.TestCase):
         self.execute(again, FakeAdapter())
         self.assertGreater((run.dir / "heartbeat.json").stat().st_mtime, old)
         self.assertEqual(runner.liveness(run.dir, again.state()), "finished")
+
+    # --- the snapshot the runner writes --------------------------------------------
+
+    def snapshot_threads(self):
+        return [th for th in threading.enumerate() if th.name == "supersprint-snapshot" and th.is_alive()]
+
+    def snapshot(self, run):
+        return json.loads((run.dir / "snapshot.json").read_text())
+
+    def test_the_snapshot_is_written_as_the_run_moves_never_half_and_ends_finished(self):
+        run = self.make_run(["3"])
+        run.snapshot_seconds = 0.02
+        fake, seen, torn, done = FakeAdapter(), [], [], threading.Event()
+
+        def reader():  # a view reading the file as fast as it can
+            while not done.is_set():
+                try:
+                    snap = json.loads((run.dir / "snapshot.json").read_text())
+                except FileNotFoundError:
+                    continue
+                except json.JSONDecodeError as e:
+                    torn.append(e)
+                    continue
+                t = snap["tickets"][0]
+                seen.append((snap["liveness"], t["stage"], tuple(a["label"] for a in t["running"])))
+
+        def slow(**kw):
+            time.sleep(0.15)  # long enough for a few ticks at every stage
+            return fake(**kw)
+
+        watcher = threading.Thread(target=reader, daemon=True)
+        watcher.start()
+        try:
+            self.execute(run, slow)
+        finally:
+            done.set()
+            watcher.join(5)
+        self.assertEqual(torn, [])
+        self.assertIn(("running", "plan", ("plan",)), seen)
+        self.assertIn(("running", "implement", ("implement",)), seen)
+        self.assertIn(("running", "handoff", ("handoff",)), seen)
+        snap = self.snapshot(run)
+        self.assertEqual((snap["shape"], snap["liveness"], snap["pid"], snap["runId"]), ("run-snapshot-1", "finished", os.getpid(), "r1"))
+        self.assertEqual([(t["id"], t["status"], t["phase"], t["running"]) for t in snap["tickets"]], [("3", "ready", "Done", [])])
+        self.assertEqual(snap["countsText"], "1 ready")
+        self.assertEqual(self.snapshot_threads(), [])
+        written = (run.dir / "snapshot.json").stat().st_mtime_ns
+        time.sleep(0.1)
+        self.assertEqual((run.dir / "snapshot.json").stat().st_mtime_ns, written)  # no more writes
+        self.assertEqual(list(run.dir.glob("*.tmp")), [])
+
+    def test_a_failed_snapshot_write_is_logged_once_and_the_run_goes_on(self):
+        import runmodel
+        run = self.make_run(["3"])
+        run.snapshot_seconds = 0.02
+        real, failures = runmodel.replace, []
+
+        def flaky(src, dst):
+            if len(failures) < 3:
+                failures.append(dst)
+                raise OSError("disk full")
+            real(src, dst)
+
+        fake = FakeAdapter()
+
+        def slow(**kw):
+            time.sleep(0.05)
+            return fake(**kw)
+        runmodel.replace = flaky
+        try:
+            summary = self.execute(run, slow)
+        finally:
+            runmodel.replace = real
+        self.assertEqual([r["ref"] for r in summary["ready"]], ["#3"])
+        self.assertEqual(len(failures), 3)
+        self.assertEqual((run.dir / "log.txt").read_text().count("snapshot not written: disk full"), 1)
+        self.assertEqual(self.snapshot(run)["liveness"], "finished")  # a later write got through
 
     def test_prompts_render_without_leftover_placeholders(self):
         t = ticket("1")
@@ -578,6 +661,57 @@ class RunCommandTest(unittest.TestCase):
             al.main(["move", "1", "Done"])
         tickets = json.loads((self.clone / ".git" / "supersprint" / "tickets.json").read_text())
         self.assertEqual(tickets[0]["status"], "Done")
+
+    def snapshot(self, *args) -> dict:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            al.main(["snapshot", *args])
+        return json.loads(out.getvalue())
+
+    def run_dir(self) -> Path:
+        runs = self.clone / ".git" / "supersprint" / "runs"
+        return max(runs.iterdir(), key=lambda p: (p / "run.json").stat().st_mtime)
+
+    def test_snapshot_of_a_finished_run_and_built_on_demand(self):
+        with redirect_stdout(io.StringIO()):
+            al.main(["run"])
+        snap = self.snapshot("--json")
+        self.assertEqual((snap["runId"], snap["liveness"]), (self.run_dir().name, "finished"))
+        self.assertEqual([(t["ref"], t["status"]) for t in snap["tickets"]], [("#1", "ready"), ("#6", "needs-human")])
+        self.assertEqual(snap["countsText"], "1 ready · 1 needs you")
+        self.assertEqual(self.snapshot(self.run_dir().name), snap)
+        (self.run_dir() / "snapshot.json").unlink()  # a run from before the snapshot file
+        built = self.snapshot()
+        mask = lambda s: {k: v for k, v in s.items() if k not in ("writtenAtMs", "pid")}  # noqa: E731
+        self.assertEqual(mask(built), mask(snap))
+        with self.assertRaises(SystemExit):
+            al.main(["snapshot", "nope"])
+
+    def test_snapshot_of_a_run_whose_runner_is_gone_or_silent(self):
+        with redirect_stdout(io.StringIO()):
+            al.main(["run", "1"])
+        d = self.run_dir()
+        state = json.loads((d / "run.json").read_text())
+        state["started"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 120))  # not a run that has just started
+        dead = subprocess.Popen([sys.executable, "-c", ""])
+        dead.wait()
+        (d / "run.json").write_text(json.dumps({**state, "finished": None, "pid": dead.pid}))
+        snap = json.loads((d / "snapshot.json").read_text())
+        (d / "snapshot.json").write_text(json.dumps({**snap, "liveness": "running", "livenessLabel": "running",
+                                                       "startedMs": snap["startedMs"] - 120_000}))  # its runner died mid-run
+        old = time.time() - 60
+        for p in d.iterdir():
+            os.utime(p, (old, old))
+        self.assertEqual(self.snapshot()["liveness"], "stopped")
+
+        (d / "run.json").write_text(json.dumps({**state, "finished": None, "pid": os.getpid()}))  # alive, but nothing written for 11 min
+        (d / "heartbeat.json").write_text("{}")
+        quiet = time.time() - 11 * 60 - 5
+        for p in [d / "run.json", d / "log.txt", *d.glob("*.log")]:
+            os.utime(p, (quiet, quiet))
+        snap = self.snapshot()
+        self.assertEqual((snap["liveness"], snap["quietMinutes"]), ("quiet", 11))
+        self.assertEqual(snap["livenessLabel"], "quiet for 11m (agents may still be working)")
 
     def test_the_stop_command_ends_the_run_and_resume_continues(self):
         import adapters

@@ -1,0 +1,33 @@
+{
+  "about": "running agents of claude, codex and cursor, each streaming a recorded log",
+  "tickets": {
+    "827": {
+      "ref": "#827",
+      "name": "Archive runs",
+      "stage": "implement",
+      "why": ""
+    }
+  },
+  "files": {
+    "824.review-spec.log": "2026-10-27T11:39:59",
+    "824.review-correctness.log": "2026-10-27T11:39:59",
+    "827.plan2.prompt.md": "2026-10-27T11:36:01",
+    "827.plan2.json": "2026-10-27T11:37:00",
+    "827.implement.prompt.md": "2026-10-27T11:37:01",
+    "827.implement.log": "2026-10-27T11:39:59"
+  },
+  "streams": {
+    "824.review-spec.log": {
+      "command": "claude -p --output-format stream-json --verbose",
+      "fixture": "claude-stream.jsonl"
+    },
+    "824.review-correctness.log": {
+      "command": "codex exec -C /w/824 --json",
+      "fixture": "codex-stream.jsonl"
+    },
+    "827.implement.log": {
+      "command": "/usr/local/bin/cursor-agent -p --output-format stream-json",
+      "fixture": "cursor-stream.jsonl"
+    }
+  }
+}

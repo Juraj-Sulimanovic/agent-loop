@@ -1,0 +1,921 @@
+"""The run model: what a run folder means, as one snapshot.
+
+The runner writes `<state>/runs/<id>/run.json`, `heartbeat.json` every few seconds while it is
+alive, `log.txt`, and per agent call `<ticket>.<label>.prompt.md` when it starts,
+`<ticket>.<label>.log` while it runs and `<ticket>.<label>.json` when it finishes. Git gives the
+size of each ticket's change so far. This module turns that into the snapshot every view shows:
+phases, pipeline steps, what each running agent is doing, usage, time left, and the wording all
+views must agree on (the counts, the liveness label).
+
+The runner rewrites the snapshot in the run folder as the run moves (`runner.SnapshotWriter`);
+`read` returns that file, or builds one for a run without it. Standard library only.
+
+The rules are the panel's run reader and activity parser, ported case for case. Keep them in step
+with `panel/hooks/reader.ts` and `panel/hooks/activity.ts` until the panel reads this snapshot.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import runner  # noqa: E402
+
+# The snapshot's shape. Bump it on every change to the keys or their meaning: a reader declines a
+# shape it does not know rather than misreading it.
+SHAPE = "run-snapshot-1"
+FILE = "snapshot.json"
+
+PHASES = ("Plan", "Build", "Review", "Handoff")
+STALE_MS = runner.STALE_BEATS * runner.HEARTBEAT_SECONDS * 1000
+QUIET_MS = runner.QUIET_SECONDS * 1000
+DIFF_EVERY_MS = 10 * 1000
+TAIL_BYTES = 64 * 1024  # of a running agent's log: enough for its last few events
+LONG_TAIL_BYTES = 512 * 1024  # when one huge event (a big file read) fills the short tail
+HEAD_BYTES = 512
+MEDIAN_EVERY_MS = 10_000
+GIT_TIMEOUT = 5  # seconds; the builder runs inside the runner and must never hang it
+
+
+def clock() -> int:
+    """Now, in epoch milliseconds. Patched in tests."""
+    return int(time.time() * 1000)
+
+
+def git_run(argv: list[str]) -> tuple[int, str]:
+    """Run git; (exit code, stdout). A git that fails or hangs gives (1, '')."""
+    try:
+        out = subprocess.run(argv, capture_output=True, text=True, timeout=GIT_TIMEOUT)
+        return out.returncode, out.stdout
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 1, ""
+
+
+# --- small helpers with the TypeScript semantics -------------------------------------------------
+
+def js_round(x: float) -> int:
+    """Math.round: halves go up, unlike Python's round."""
+    return math.floor(x + 0.5)
+
+
+def is_num(x) -> bool:
+    """typeof x === 'number' (a bool is not a number)."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def parse_ms(text) -> int | None:
+    """Date.parse of the runner's timestamps (local ISO seconds), or None when it is not a date."""
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        d = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    try:
+        return js_round(d.timestamp() * 1000)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def nz(value, default):
+    """value ?? default: only a missing value or null falls back."""
+    return default if value is None else value
+
+
+def _ticket(tickets: dict, tid: str) -> dict:
+    t = tickets.get(tid)
+    return t if isinstance(t, dict) else {}
+
+
+def mtime_ms(st: os.stat_result) -> int:
+    return st.st_mtime_ns // 1_000_000
+
+
+def short(ms: float) -> str:
+    """48s, 3m05s, 14m, 1h02m: the panel's short duration."""
+    s = max(0, js_round(ms / 1000))
+    if s < 60:
+        return f"{s}s"
+    m = s // 60
+    if m < 10:
+        return f"{m}m{s % 60:02d}s"
+    if m < 60:
+        return f"{m}m"
+    return f"{m // 60}h{m % 60:02d}m"
+
+
+def hhmm(ms: int) -> str:
+    return time.strftime("%H:%M", time.localtime(ms / 1000))
+
+
+# --- the activity parser: what a running agent is doing, from the tail of its streamed log --------
+#
+# The runner writes <ticket>.<label>.log as `$ <command>`, `--- stdout`, one JSON event per line
+# while the agent runs, then `--- stderr` when it ends. Each tool streams its own event format. A
+# line that is not an event of a known shape is skipped: an unknown format gives nothing, never an
+# error.
+
+ACTION_MAX = 60
+_WS = re.compile(r"\s+")
+
+
+def shorten(text: str) -> str:
+    """One line, at most ACTION_MAX characters: the start of a long command tells it apart."""
+    line = _WS.sub(" ", text).strip()
+    return f"{line[:ACTION_MAX - 1]}…" if len(line) > ACTION_MAX else line
+
+
+def _base(path: str) -> str:
+    return "/".join(path.split("/")[-2:]) if len(path) > 40 else path
+
+
+def target(inp) -> str:
+    """What a tool call works on, from its input: the file, the command, the pattern."""
+    if not isinstance(inp, dict):
+        return ""
+    for key in ("file_path", "path", "notebook_path"):
+        if isinstance(inp.get(key), str):
+            return _base(inp[key])
+    for key in ("command", "pattern", "query", "url", "description", "prompt"):
+        if isinstance(inp.get(key), str):
+            return inp[key]
+    return ""
+
+
+def call(name: str, inp) -> str:
+    return shorten(f"{name} {target(inp)}")
+
+
+def _claude(evs: list[dict]) -> dict:
+    got: dict = {}
+    for e in evs:
+        if e.get("type") == "system" and e.get("subtype") == "init" and isinstance(e.get("model"), str):
+            got["model"] = e["model"]
+        m = e.get("message")
+        if e.get("type") != "assistant" or not m:
+            continue
+        if not isinstance(m, dict):
+            continue
+        if isinstance(m.get("model"), str):
+            got["model"] = m["model"]
+        u = m.get("usage")
+        if isinstance(u, dict) and is_num(u.get("input_tokens")):
+            got["contextTokens"] = (u["input_tokens"] + (u.get("cache_read_input_tokens") or 0)
+                                    + (u.get("cache_creation_input_tokens") or 0))
+        for part in m.get("content") if isinstance(m.get("content"), list) else []:
+            if isinstance(part, dict) and part.get("type") == "tool_use" and isinstance(part.get("name"), str):
+                got["action"] = "answering" if part["name"] == "StructuredOutput" else call(part["name"], part.get("input"))
+    return got
+
+
+def _changed_paths(item: dict) -> str:
+    return ", ".join(str(c.get("path")) for c in item["changes"] if isinstance(c, dict) and c.get("path"))
+
+
+def _codex(evs: list[dict]) -> dict:
+    """Codex reports tokens only per turn, summed over its model calls: not a context size, so none."""
+    got: dict = {}
+    for e in evs:
+        item = e.get("item")
+        if e.get("type") in ("item.started", "item.completed") and item and isinstance(item, dict):
+            kind = item.get("type")
+            if kind == "command_execution" and isinstance(item.get("command"), str):
+                got["action"] = call("$", {"command": item["command"]})
+            elif kind == "file_change" and isinstance(item.get("changes"), list):
+                got["action"] = call("Edit", {"path": _changed_paths(item)})
+            elif kind == "mcp_tool_call" and isinstance(item.get("tool"), str):
+                got["action"] = call(item["tool"], item.get("arguments"))
+            elif kind == "web_search":
+                got["action"] = call("Search", {"query": item.get("query")})
+            elif kind == "agent_message" and e.get("type") == "item.completed":
+                got["action"] = "answering"
+    return got
+
+
+def _cursor_call(tc) -> str | None:
+    keys = list(tc.keys()) if isinstance(tc, dict) else [str(i) for i in range(len(tc))]
+    if not keys or not keys[0]:
+        return None
+    kind = keys[0]
+    value = tc[kind] if isinstance(tc, dict) else tc[0]
+    name = re.sub(r"ToolCall\Z", "", kind)
+    args = value.get("args") if isinstance(value, dict) else None
+    return call("$" if name == "shell" else name[:1].upper() + name[1:], args)
+
+
+def _cursor(evs: list[dict]) -> dict:
+    got: dict = {}
+    for e in evs:
+        if e.get("type") == "system" and e.get("subtype") == "init" and isinstance(e.get("model"), str):
+            got["model"] = e["model"]
+        tc = e.get("tool_call")
+        if e.get("type") == "tool_call" and e.get("subtype") == "started" and tc and isinstance(tc, (dict, list)):
+            action = _cursor_call(tc)
+            if action is not None:
+                got["action"] = action
+    return got
+
+
+PARSERS: dict[str, Callable[[list[dict]], dict]] = {"claude": _claude, "codex": _codex, "cursor": _cursor}
+
+
+def tool_of(header: str) -> str | None:
+    """The tool a log belongs to, from its `$ <command>` header."""
+    m = re.match(r"\$ (\S+)", header)
+    if not m:
+        return None
+    binary = m.group(1).split("/")[-1]
+    return "cursor" if binary == "cursor-agent" else binary if binary in PARSERS else None
+
+
+def events(text: str, cut: bool) -> list[dict]:
+    """The events in a piece of a log. `cut` says the piece starts mid-file: its first line is partial."""
+    lines = text.split("\n")
+    if cut:
+        lines = lines[1:]
+    out = []
+    for line in lines:
+        if line.startswith("--- stderr"):
+            break  # what follows is the tool's stderr, not events
+        if not line.startswith("{"):
+            continue
+        try:
+            e = json.loads(line)
+        except (ValueError, RecursionError):
+            continue  # a line still being written, or not an event
+        if isinstance(e, dict):
+            out.append(e)
+    return out
+
+
+def parse(tool: str | None, evs: list[dict]) -> dict:
+    """What the events say: action, model, contextTokens. An unknown format gives {}."""
+    parser = PARSERS.get(tool) if tool else None
+    if not parser:
+        return {}
+    try:
+        return parser(evs)
+    except Exception:  # noqa: BLE001 - a strange event must never break the snapshot
+        return {}
+
+
+# Context windows of models no finished agent of the run has reported one for. Only figures a tool
+# reported in a real run: a wrong window is worse than no bar.
+WINDOWS = {"claude-opus-5-5": 1_000_000}
+
+
+def window_of(model: str | None, learned: dict[str, int]) -> int | None:
+    if not model:
+        return None
+    return learned.get(model) if learned.get(model) is not None else WINDOWS.get(model)
+
+
+# --- the reader's rules ---------------------------------------------------------------------------
+
+def phase_of(stage: str) -> str:
+    if stage in ("done", "planned", "stopped"):
+        return "Done"
+    if stage in ("queued", "waiting") or re.fullmatch(r"plan[0-9]*", stage):
+        return "Plan"
+    if stage == "implement" or re.fullmatch(r"fix[0-9]*", stage) or re.fullmatch(r"resolve[0-9]*", stage):
+        return "Build"
+    if re.fullmatch(r"handoff[0-9]*", stage):
+        return "Handoff"
+    return "Review"  # review*, verify*, checks
+
+
+def step_of(label: str) -> tuple[str, str]:
+    """(key, name) of the step an agent label belongs to: one review round's agents are one step."""
+    if m := re.fullmatch(r"plan([0-9]*)", label):
+        return label, "re-plan" if m.group(1) else "plan"
+    if m := re.match(r"(?:review|verify)([0-9]*)-", label):
+        n = int(m.group(1) or 0)
+        return f"review{n}", f"review {n + 1}" if n else "review"
+    if m := re.fullmatch(r"fix([0-9]+)", label):
+        return label, f"fix {m.group(1)}"
+    if re.fullmatch(r"handoff[0-9]*", label):
+        return "handoff", "handoff"
+    if re.fullmatch(r"resolve[0-9]*", label):
+        return "resolve", "resolve"
+    return label, label
+
+
+def is_result(name: str) -> bool:
+    """An agent result file: <ticket>.<label>.json, not a round, checks or the run's own files."""
+    return bool(re.fullmatch(r"[^.]+\.[^.]+\.json", name)) and not re.search(r"\.(round[0-9]+|checks)\.json\Z", name)
+
+
+def tokens_of(u: dict) -> int:
+    return sum(u[k] for k in ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens") if is_num(u.get(k)))
+
+
+def stage_tool(label: str, agents) -> str | None:
+    """The tool the run gave a stage, for an agent whose log says nothing yet."""
+    agents = agents if isinstance(agents, dict) else {}
+    stage = ("plan" if label.startswith("plan") else "review" if re.match(r"review|verify", label)
+             else "fix" if label.startswith("fix") else "handoff" if label.startswith("handoff")
+             else "implement" if label == "implement" else "")
+    return (agents.get(stage) if stage else None) or agents.get("default") or None
+
+
+_FAILED = re.compile(r"(\S+) (\S+) (\S+) failed: (.*)")
+_WAITS = re.compile(r"\S+ (\S+): waits for (.+)")
+
+
+def _log_time(line: str) -> int | None:
+    return parse_ms(line[:19])  # the runner logs local ISO seconds
+
+
+def timeline(tid: str, ref: str, stage: str, entries: dict[str, dict], log: list[str], failed: dict[str, str],
+             last_change: int, is_over: bool, summaries: dict[str, str], usage: dict[str, dict]) -> tuple[list, list]:
+    """A ticket's steps and its agents still running, from its prompt and result files and the log."""
+    groups: dict[str, dict] = {}
+    running = []
+    for name, entry in entries.items():
+        if not name.startswith(f"{tid}.") or not name.endswith(".prompt.md"):
+            continue
+        label = name[len(tid) + 1:-len(".prompt.md")]
+        result = entries.get(f"{tid}.{label}.json")
+        key, step_name = step_of(label)
+        g = groups.get(key) or {"name": step_name, "start": entry["mtimeMs"], "end": 0, "done": 0, "total": 0,
+                                "failed": 0, "reason": None, "tokens": 0, "cost": 0, "costs": 0}
+        g["start"] = min(g["start"], entry["mtimeMs"])
+        g["total"] += 1
+        why = failed.get(f"{ref} {label}")
+        if result:
+            g["done"] += 1
+            g["end"] = max(g["end"], result["mtimeMs"])
+            u = usage.get(result["name"])
+            if u:
+                g["tokens"] += tokens_of(u)
+                if is_num(u.get("costUsd")):
+                    g["cost"] += u["costUsd"]
+                    g["costs"] += 1
+        elif is_over or why is not None:
+            g["failed"] += 1
+            g["end"] = max(g["end"], entry["mtimeMs"])
+            if g["reason"] is None:
+                g["reason"] = why
+        else:
+            running.append({"label": label, "startMs": entry["mtimeMs"]})
+        groups[key] = g
+
+    steps = []
+    for key, g in groups.items():
+        is_open = g["done"] + g["failed"] < g["total"]
+        state = "running" if is_open else "failed" if g["failed"] else "done"  # a failed reviewer fails its round
+        round_ = re.fullmatch(r"review([0-9]+)", key)
+        result = None
+        if state == "done":
+            result = summaries.get(f"{tid}.round{round_.group(1)}.json" if round_ else f"{tid}.{key}.json")
+        step = {"name": g["name"], "state": state, "startMs": g["start"], "endMs": None if is_open else g["end"]}
+        if key.startswith("review"):
+            step["marks"] = {"done": g["done"], "total": g["total"]}
+        if result:
+            step["result"] = result
+        if state == "failed" and g["reason"]:
+            step["reason"] = g["reason"]
+        if g["tokens"]:
+            step["tokens"] = g["tokens"]
+        if g["costs"]:
+            step["costUsd"] = g["cost"]
+        steps.append(step)
+
+    # Waits come from the log: "<ref>: waits for X" until the ticket's next step starts.
+    for line in log:
+        m = _WAITS.fullmatch(line)
+        if not m or m.group(1) != ref:
+            continue
+        start = _log_time(line)
+        if start is None:
+            continue
+        later = sorted((s for s in steps if s["startMs"] >= start), key=lambda s: s["startMs"])
+        nxt = later[0] if later else None
+        waiting = not nxt and stage == "waiting" and not is_over
+        steps.append({"name": "waited", "state": "waiting" if waiting else "done", "startMs": start,
+                      "endMs": None if waiting else (nxt["startMs"] if nxt else last_change), "note": m.group(2)})
+    steps.sort(key=lambda s: s["startMs"])
+    running.sort(key=lambda a: a["label"])
+    return steps, running
+
+
+KINDS = ("plan", "implement", "review", "handoff")
+SKIP_ESTIMATE = {"ready", "deferred", "stopped", "planned", "needs-human"}
+
+
+def _kind_of_label(label: str) -> str | None:
+    if re.fullmatch(r"plan[0-9]*", label):
+        return "plan"
+    if label == "implement":
+        return "implement"
+    if re.match(r"review|verify", label):
+        return "review"
+    if re.fullmatch(r"fix[0-9]+", label):
+        return "fix"
+    if re.fullmatch(r"handoff[0-9]*", label):
+        return "handoff"
+    return None
+
+
+def _kind_of_step(name: str) -> str | None:
+    if name in ("plan", "re-plan"):
+        return "plan"
+    if name == "implement":
+        return "implement"
+    if name.startswith("review"):
+        return "review"
+    if name.startswith("fix"):
+        return "fix"
+    if name == "handoff":
+        return "handoff"
+    return None
+
+
+def _median(xs: list[float]) -> float:
+    s = sorted(xs)
+    i = len(s) // 2
+    return s[i] if len(s) % 2 else (s[i - 1] + s[i]) / 2
+
+
+def time_left(tickets: list[dict], medians: dict[str, float], now: int) -> int | None:
+    """The time the open tickets still need: the median of each stage they have not finished, and the
+    remainder of the one they are in. The run's estimate is the longest of those, since tickets run
+    together. No history for a stage a ticket still has to pass, and no estimate."""
+    open_ = [t for t in tickets if t["phase"] != "Done" and t["status"] not in SKIP_ESTIMATE]
+    if not open_ or not any(k in medians for k in KINDS):
+        return None
+    worst = 0.0
+    for t in open_:
+        done: set[str] = set()
+        running = None
+        for step in t["steps"]:
+            kind = _kind_of_step(step["name"])
+            if not kind or kind == "fix":
+                continue
+            if step["state"] == "done":
+                done.add(kind)
+            elif step["state"] == "running":
+                running = (kind, now - step["startMs"])
+        if re.fullmatch(r"fix[0-9]*", t["stage"]):
+            done.discard("review")
+        total = 0.0
+        for kind in KINDS:
+            if kind in done:
+                continue
+            med = medians.get(kind)
+            if med is None:
+                return None
+            total += max(0, med - running[1]) if running and running[0] == kind else med
+        worst = max(worst, total)
+    return js_round(worst) if worst > 0 else None
+
+
+def diff_text(stat: str, added_code: int, added: str) -> str:
+    """How big the ticket's change is so far: `3 files +120 −4, 1 new`."""
+    m = re.search(r"(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?", stat)
+    fresh = len([x for x in added.split("\n") if x]) if added_code == 0 else 0
+    parts = [f"{m.group(1)} file{'' if m.group(1) == '1' else 's'} +{m.group(2) or 0} −{m.group(3) or 0}"] if m else []
+    if fresh:
+        parts.append(f"{fresh} new")
+    return ", ".join(parts)
+
+
+# --- the shared wording ----------------------------------------------------------------------------
+
+def counts_text(counts: dict) -> str:
+    """What the run came to: `1 ready · 1 needs you · 2 deferred`, zero parts left out."""
+    n = counts.get("needsHuman", 0)
+    parts = [f"{counts['ready']} ready" if counts.get("ready") else "",
+             f"{n} need{'s' if n == 1 else ''} you" if n else "",
+             f"{counts['deferred']} deferred" if counts.get("deferred") else ""]
+    return " · ".join(p for p in parts if p)
+
+
+def liveness_label(s: dict) -> str:
+    live = s["liveness"]
+    if live == "running":
+        return "running"
+    if live == "quiet":
+        return f"quiet for {short(s['nowMs'] - s['lastChangeMs'])} (agents may still be working)"
+    if live == "stopped":
+        return f"stopped · resume: supersprint.py run --resume {s['runId']} --detach"
+    head = f"finished {hhmm(s['finishedMs'])}" if s.get("finishedMs") else "finished"
+    return " · ".join(p for p in (head, counts_text(s["counts"])) if p)
+
+
+def _wording(s: dict) -> dict:
+    s["countsText"] = counts_text(s["counts"])
+    s["livenessLabel"] = liveness_label(s)
+    s.pop("quietMinutes", None)
+    if s["liveness"] == "quiet":
+        s["quietMinutes"] = max(0, (s["nowMs"] - s["lastChangeMs"]) // 60_000)
+    return s
+
+
+# --- the builder -----------------------------------------------------------------------------------
+
+def listing(run_dir: Path) -> dict[str, dict]:
+    """The run folder's files, by name, sorted: the order steps that start together keep."""
+    out = {}
+    try:
+        with os.scandir(run_dir) as it:
+            found = sorted(it, key=lambda e: e.name)
+    except OSError:
+        return out
+    for e in found:
+        try:
+            if not e.is_file():
+                continue
+            st = e.stat()
+        except OSError:
+            continue
+        out[e.name] = {"name": e.name, "size": st.st_size, "mtimeMs": mtime_ms(st)}
+    return out
+
+
+def signature(entries: dict[str, dict]) -> str:
+    """What the folder holds, for telling a change: the heartbeat, the snapshot itself and
+    temporary files left out."""
+    return "|".join(f"{e['name']}:{e['size']}:{e['mtimeMs']}" for e in entries.values()
+                    if e["name"] not in (runner.Heartbeat.FILE, FILE) and not e["name"].endswith(".tmp"))
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        return None
+
+
+def _read_bytes(path: Path, offset: int, length: int) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            return f.read(max(0, length)).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _last_change(entries: dict[str, dict]) -> int:
+    """When run.json, the log or an agent's log was last written; 0 when none is there."""
+    return max([0, *(e["mtimeMs"] for e in entries.values() if e["name"] in ("run.json", "log.txt") or e["name"].endswith(".log"))])
+
+
+class Builder:
+    """Builds snapshots of runs, keeping what a rebuild can reuse: the parsed run.json and log while
+    the folder listing is the same, agent results and summaries by mtime, log tails by size, and each
+    worktree's diff for DIFF_EVERY_MS. The runner's writer keeps one; a one-off read makes its own."""
+
+    def __init__(self, git: Callable[[list[str]], tuple[int, str]] | None = None):
+        self.git = git
+        self.parsed: dict[str, tuple[str, dict, list[str]]] = {}
+        self.results: dict[str, tuple[int, str]] = {}
+        self.usage: dict[str, tuple[int, dict | None]] = {}
+        self.tools: dict[str, str | None] = {}
+        self.tails: dict[str, tuple[int, dict]] = {}
+        self.diffs: dict[str, tuple[int, str]] = {}
+        self.medians: tuple[int, str, dict] | None = None
+
+    def _git(self, argv: list[str]) -> tuple[int, str]:
+        return (self.git or git_run)(argv)
+
+    # run.json and log.txt, read again only when the folder changed
+    def _parsed(self, run_dir: Path, entries: dict[str, dict]) -> tuple[dict, list[str]] | None:
+        sig = signature(entries)
+        key = str(run_dir)
+        known = self.parsed.get(key)
+        if known and known[0] == sig:
+            return known[1], known[2]
+        run = _read_json(run_dir / "run.json")
+        if not isinstance(run, dict):
+            return (known[1], known[2]) if known else None  # caught mid-write on an old runner
+        try:
+            text = (run_dir / "log.txt").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        log = [line for line in text.split("\n") if line]
+        self.parsed = {key: (sig, run, log)}  # one run at a time
+        return run, log
+
+    def _reported(self, run_dir: Path, entry: dict) -> dict | None:
+        key = f"{run_dir}/{entry['name']}"
+        known = self.usage.get(key)
+        if known and known[0] == entry["mtimeMs"]:
+            return known[1]
+        data = _read_json(run_dir / entry["name"])
+        u = data.get("usage") if isinstance(data, dict) else None
+        usage = u if isinstance(u, dict) else ({} if isinstance(u, list) else None)
+        self.usage[key] = (entry["mtimeMs"], usage)
+        return usage
+
+    def _summary(self, run_dir: Path, entry: dict) -> str:
+        """What a finished step came to: a plan's files, a review round's findings."""
+        key = f"{run_dir}/{entry['name']}"
+        known = self.results.get(key)
+        if known and known[0] == entry["mtimeMs"]:
+            return known[1]
+        data = _read_json(run_dir / entry["name"])
+        summary = ""
+        if data is not None:
+            data = data if isinstance(data, dict) else {}
+            if re.search(r"\.plan[0-9]*\.json\Z", entry["name"]):
+                n = len(data["files"]) if isinstance(data.get("files"), list) else 0
+                summary = f"{n} file{'' if n == 1 else 's'}"
+            else:
+                found = data["findings"] if isinstance(data.get("findings"), list) else []
+                if None not in found:
+                    by = [(sev, sum(1 for f in found if isinstance(f, dict) and f.get("severity") == sev))
+                          for sev in ("blocker", "major", "minor")]
+                    by = [(sev, n) for sev, n in by if n]
+                    summary = ", ".join(f"{n} {sev}" for sev, n in by) if by else "no findings"
+        self.results[key] = (entry["mtimeMs"], summary)
+        return summary
+
+    def _activity(self, run_dir: Path, entry: dict, learned: dict[str, int]) -> dict:
+        """What a running agent is doing: its log's tool (from the header, read until it is there) and
+        the tail's events. Only the tail is read, and again only when the log has grown."""
+        key = f"{run_dir}/{entry['name']}"
+        known = self.tails.get(key)
+        if known and known[0] == entry["size"]:
+            return known[1]
+        path = run_dir / entry["name"]
+        if self.tools.get(key) is None:
+            self.tools[key] = tool_of(_read_bytes(path, 0, HEAD_BYTES))
+        tool = self.tools[key]
+        evs: list[dict] = []
+        for size in (TAIL_BYTES, LONG_TAIL_BYTES):
+            offset = max(0, entry["size"] - size)
+            evs = events(_read_bytes(path, offset, entry["size"] - offset), offset > 0)
+            if evs or offset == 0:
+                break
+        got = parse(tool, evs)
+        window = got.get("contextWindow") or window_of(got.get("model"), learned)
+        result: dict = {}
+        if tool:
+            result["tool"] = tool
+        if got.get("model"):
+            result["model"] = got["model"]
+        if got.get("action"):
+            result["action"] = got["action"]
+        if is_num(got.get("contextTokens")):
+            result["contextTokens"] = got["contextTokens"]
+            if window:
+                result["contextPct"] = min(100, js_round(got["contextTokens"] / window * 100))
+        self.tails[key] = (entry["size"], result)
+        return result
+
+    def _diff(self, worktree: str, now: int) -> str:
+        known = self.diffs.get(worktree)
+        if known and now - known[0] < DIFF_EVERY_MS:
+            return known[1]
+        _, stat = self._git(["git", "-C", worktree, "diff", "HEAD", "--shortstat"])
+        code, added = self._git(["git", "-C", worktree, "ls-files", "--others", "--exclude-standard"])
+        value = diff_text(stat, code, added)
+        self.diffs[worktree] = (now, value)
+        return value
+
+    def _medians(self, runs_dir: Path, skip: str, now: int) -> dict[str, float]:
+        """How long the same stages took in the last ten finished runs, the live one left out."""
+        known = self.medians
+        if known and known[1] == str(runs_dir) and now - known[0] < MEDIAN_EVERY_MS:
+            return known[2]
+        samples: dict[str, list[float]] = {}
+        dirs = []
+        try:
+            with os.scandir(runs_dir) as it:
+                for e in it:
+                    try:
+                        if e.is_dir() and e.name != skip:
+                            dirs.append((mtime_ms(e.stat()), e.name))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        dirs.sort(key=lambda d: (-d[0], d[1]))
+        for _, name in dirs[:10]:
+            state = _read_json(runs_dir / name / "run.json")
+            if not isinstance(state, dict) or not state.get("finished"):
+                continue
+            files = listing(runs_dir / name)
+            for fname, f in files.items():
+                m = re.fullmatch(r"[^.]+\.([^.]+)\.json", fname)
+                if not m or not is_result(fname):
+                    continue
+                prompt = files.get(fname[:-len(".json")] + ".prompt.md")
+                if not prompt:
+                    continue
+                took = f["mtimeMs"] - prompt["mtimeMs"]
+                kind = _kind_of_label(m.group(1))
+                if not kind or kind == "fix" or took <= 0 or took > 6 * 60 * 60 * 1000:
+                    continue
+                samples.setdefault(kind, []).append(took)
+        values = {kind: _median(xs) for kind, xs in samples.items()}
+        self.medians = (now, str(runs_dir), values)
+        return values
+
+    def build(self, run_dir: Path, now_ms: int | None = None, alive: Callable[[object], bool] | None = None,
+              liveness: str | None = None, pid: int | None = None) -> dict | None:
+        """The snapshot of a run folder, or None when it has no readable run.json.
+
+        `liveness` forces the run's state (the runner's last write after a stop: its own pid is still
+        alive); `pid` is the runner writing it, else run.json's."""
+        run_dir = Path(run_dir)
+        now = clock() if now_ms is None else now_ms
+        alive = alive or runner.pid_alive
+        entries = listing(run_dir)
+        got = self._parsed(run_dir, entries)
+        if got is None:
+            return None
+        run, log = got
+        name = run_dir.name
+        tickets_state = run.get("tickets") if isinstance(run.get("tickets"), dict) else {}
+        prepared = [p for p in run.get("prepared") or [] if isinstance(p, dict)] if isinstance(run.get("prepared"), list) else []
+
+        last_change = _last_change(entries)
+        started_text = run.get("started") if run.get("started") is not None else run.get("created")
+        started = parse_ms(started_text) or (entries["run.json"]["mtimeMs"] if "run.json" in entries else 0) or last_change
+        finished = (parse_ms(run["finished"]) or last_change) if run.get("finished") else None
+        beat = entries.get(runner.Heartbeat.FILE, {}).get("mtimeMs")
+        if liveness:
+            live = liveness
+        elif finished is not None:
+            live = "finished"
+        # a run just created has no heartbeat yet, and for a moment no pid: not stopped
+        elif (beat is None or now - beat > STALE_MS) and now - started > STALE_MS and not alive(run.get("pid")):
+            live = "stopped"
+        else:
+            live = "quiet" if now - last_change >= QUIET_MS else "running"
+
+        # An agent call that failed leaves a prompt without a result: the log says so, and why.
+        failed = {}
+        for line in log:
+            if m := _FAILED.fullmatch(line):
+                failed[f"{m.group(2)} {m.group(3)}"] = m.group(4)
+
+        # What the finished agents reported: per result file, the run's totals, and the context
+        # windows they name, for the bars of running agents on the same model.
+        usage: dict[str, dict] = {}
+        learned: dict[str, int] = {}
+        total = {"tokens": 0, "costUsd": None, "agents": 0}
+        for entry in entries.values():
+            if not is_result(entry["name"]):
+                continue
+            u = self._reported(run_dir, entry)
+            if u is None:
+                continue
+            usage[entry["name"]] = u
+            total["tokens"] += tokens_of(u)
+            total["agents"] += 1
+            if is_num(u.get("costUsd")):
+                total["costUsd"] = (total["costUsd"] or 0) + u["costUsd"]
+            if u.get("model") and is_num(u.get("contextWindow")):
+                learned[u["model"]] = u["contextWindow"]
+
+        order = [str(p.get("id")) for p in prepared]
+        ids = [*order, *(i for i in tickets_state if i not in order)]
+        refs = {i: nz(_ticket(tickets_state, i).get("ref"), f"#{i}") for i in ids}
+
+        summaries = {e["name"]: self._summary(run_dir, e) for e in entries.values()
+                     if re.search(r"\.(plan[0-9]*|round[0-9]+)\.json\Z", e["name"])}
+
+        tickets = []
+        for tid in ids:
+            t = _ticket(tickets_state, tid)
+            stage = str(nz(t.get("stage"), "queued"))
+            ref = refs[tid]
+            phase = phase_of(stage)
+            is_over = phase == "Done" or live in ("finished", "stopped")
+            steps, started_agents = timeline(tid, ref, stage, entries, log, failed, last_change, is_over, summaries, usage)
+            running = []
+            for agent in started_agents:
+                log_entry = entries.get(f"{tid}.{agent['label']}.log")
+                seen = self._activity(run_dir, log_entry, learned) if log_entry else {}
+                tool = seen.get("tool") or stage_tool(agent["label"], run.get("agents"))
+                running.append({**agent, **({"tool": tool} if tool else {}), **{k: v for k, v in seen.items() if k != "tool"}})
+            worktree = next((p.get("worktree") for p in prepared if str(p.get("id")) == tid), None)
+            tickets.append({
+                "id": tid,
+                "ref": ref,
+                "name": nz(t.get("name"), ""),
+                "phase": phase,
+                "stage": stage,
+                "status": nz(t.get("status"), ""),
+                "rounds": nz(t.get("rounds"), 0),
+                "risk": "high" if t.get("risk") == "high" else "normal",
+                "why": nz(t.get("why"), ""),
+                "running": running,
+                "steps": steps,
+                "diff": self._diff(worktree, now) if worktree and phase not in ("Done", "Plan") else "",
+            })
+
+        # A ticket is in the batch once its implementer started; the later phases count only those.
+        built = [t for t in tickets if f"{t['id']}.implement.prompt.md" in entries or (t["phase"] != "Plan" and t["status"] != "deferred")]
+
+        def index(t: dict) -> int:
+            return len(PHASES) if t["phase"] == "Done" else PHASES.index(t["phase"])
+
+        phases = []
+        for i, phase_name in enumerate(PHASES):
+            pool = tickets if phase_name == "Plan" else built
+            phases.append({"name": phase_name, "done": sum(1 for t in pool if index(t) > i), "total": len(pool)})
+        counted = [t for t in tickets if t["status"] != "deferred"]
+        progress = {"done": sum(index(t) for t in counted), "total": len(counted) * len(PHASES)}
+        counts = {
+            "ready": sum(1 for t in tickets if t["status"] in ("ready", "planned")),
+            "needsHuman": sum(1 for t in tickets if t["status"] == "needs-human"),
+            "deferred": sum(1 for t in tickets if t["status"] == "deferred"),
+        }
+        agents = run.get("agents") if isinstance(run.get("agents"), dict) else {}
+        tools = " ".join(f"{stage}={tool}" for stage, tool in agents.items() if tool)
+        is_live = live in ("running", "quiet")
+        medians = self._medians(run_dir.parent, name, now)
+        runner_pid = pid if pid is not None else run.get("pid")
+        snap = {
+            "shape": SHAPE,
+            "runId": nz(run.get("id"), name),
+            "liveness": live,
+            "planOnly": run.get("planOnly") is True,
+            "startedMs": started,
+            "lastChangeMs": last_change,
+            "finishedMs": finished,
+            "nowMs": now if is_live else (finished if finished is not None else last_change),
+            "tools": tools,
+            "phases": phases,
+            "progress": progress,
+            "counts": counts,
+            "tickets": tickets,
+            "usage": total,
+            "estimateMs": time_left(tickets, medians, now) if is_live else None,  # a run that is not moving has no time left
+            "log": [re.sub(r"^\d{4}-\d\d-\d\dT", "", line) for line in log[-4:]],
+            "writtenAtMs": now,
+        }
+        if is_num(runner_pid) and runner_pid:
+            snap["pid"] = int(runner_pid)
+        return _wording(snap)
+
+
+def build(run_dir: Path, now_ms: int | None = None, alive: Callable[[object], bool] | None = None,
+          git: Callable[[list[str]], tuple[int, str]] | None = None) -> dict | None:
+    """The snapshot of a run folder, built now. None when the folder has no readable run.json."""
+    return Builder(git).build(run_dir, now_ms, alive)
+
+
+def refresh(snap: dict, run_dir: Path, now_ms: int, alive: Callable[[object], bool] | None = None,
+            builder: Builder | None = None) -> dict | None:
+    """A written snapshot, brought up to now. A file that says finished or stopped is final. One that
+    says running or quiet may be from a runner that died since: its liveness is derived again from
+    the heartbeat, the pid and the folder; when the run is no longer live, it is built again, so its
+    agents read as ended."""
+    if snap.get("liveness") not in ("running", "quiet"):
+        return snap
+    run_dir = Path(run_dir)
+    alive = alive or runner.pid_alive
+    state = _read_json(run_dir / "run.json")
+    if not isinstance(state, dict) or state.get("finished"):
+        return (builder or Builder()).build(run_dir, now_ms, alive)
+    beat_ms = None
+    try:
+        beat_ms = mtime_ms((run_dir / runner.Heartbeat.FILE).stat())
+    except OSError:
+        pass
+    changed = _last_change(listing(run_dir))
+    last = changed or int(snap.get("lastChangeMs") or 0)  # the folder is the truth
+    started = int(snap.get("startedMs") or 0)
+    pid = state.get("pid") or snap.get("pid")
+    if (beat_ms is None or now_ms - beat_ms > STALE_MS) and now_ms - started > STALE_MS and not alive(pid):
+        return (builder or Builder()).build(run_dir, now_ms, alive)
+    out = {**snap, "lastChangeMs": last, "nowMs": now_ms, "liveness": "quiet" if now_ms - last >= QUIET_MS else "running"}
+    return _wording(out)
+
+
+def read(run_dir: Path, now_ms: int | None = None, alive: Callable[[object], bool] | None = None,
+         builder: Builder | None = None) -> dict | None:
+    """The run's snapshot: the runner's file brought up to now, or built on demand when there is no
+    file, it is damaged, or its shape is one this code does not know."""
+    run_dir = Path(run_dir)
+    now = clock() if now_ms is None else now_ms
+    snap = _read_json(run_dir / FILE)
+    if isinstance(snap, dict) and snap.get("shape") == SHAPE:
+        return refresh(snap, run_dir, now, alive, builder)
+    return (builder or Builder()).build(run_dir, now, alive)
+
+
+def write(run_dir: Path, snap: dict) -> None:
+    """Write the snapshot atomically: a temporary file, then a rename. A reader never sees half."""
+    path = Path(run_dir) / FILE
+    tmp = path.with_name(FILE + ".tmp")
+    tmp.write_text(json.dumps(snap, indent=2, ensure_ascii=False), encoding="utf-8")
+    replace(tmp, path)
+
+
+def replace(src: Path, dst: Path) -> None:
+    os.replace(src, dst)  # its own seam, so a test can fail the writer's rename alone

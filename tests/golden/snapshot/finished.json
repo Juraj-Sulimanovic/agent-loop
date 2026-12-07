@@ -1,0 +1,178 @@
+{
+  "shape": "run-snapshot-1",
+  "runId": "20261027-113232",
+  "liveness": "finished",
+  "planOnly": false,
+  "startedMs": 1793100752000,
+  "lastChangeMs": 1793101200000,
+  "finishedMs": 1793101200000,
+  "nowMs": 1793101200000,
+  "tools": "default=claude review=codex",
+  "phases": [
+    {
+      "name": "Plan",
+      "done": 4,
+      "total": 4
+    },
+    {
+      "name": "Build",
+      "done": 2,
+      "total": 2
+    },
+    {
+      "name": "Review",
+      "done": 2,
+      "total": 2
+    },
+    {
+      "name": "Handoff",
+      "done": 2,
+      "total": 2
+    }
+  ],
+  "progress": {
+    "done": 8,
+    "total": 8
+  },
+  "counts": {
+    "ready": 1,
+    "needsHuman": 1,
+    "deferred": 2
+  },
+  "tickets": [
+    {
+      "id": "824",
+      "ref": "#824",
+      "name": "Show runs without reading their payload",
+      "phase": "Done",
+      "stage": "done",
+      "status": "needs-human",
+      "rounds": 1,
+      "risk": "high",
+      "why": "the handoff step failed twice; `supersprint.py run --resume 20261027-113232` tries only the handoff again",
+      "running": [],
+      "steps": [
+        {
+          "name": "plan",
+          "state": "done",
+          "startMs": 1793100752000,
+          "endMs": 1793100820000,
+          "result": "3 files",
+          "tokens": 21000,
+          "costUsd": 0.05
+        },
+        {
+          "name": "implement",
+          "state": "done",
+          "startMs": 1793100821000,
+          "endMs": 1793101080000,
+          "tokens": 40000,
+          "costUsd": 0.25
+        },
+        {
+          "name": "review",
+          "state": "done",
+          "startMs": 1793101198000,
+          "endMs": 1793101199000,
+          "marks": {
+            "done": 3,
+            "total": 3
+          }
+        },
+        {
+          "name": "handoff",
+          "state": "failed",
+          "startMs": 1793101200000,
+          "endMs": 1793101200000,
+          "reason": "claude exited 1: overloaded"
+        }
+      ],
+      "diff": ""
+    },
+    {
+      "id": "825",
+      "ref": "#825",
+      "name": "Filter runs",
+      "phase": "Done",
+      "stage": "done",
+      "status": "ready",
+      "rounds": 0,
+      "risk": "normal",
+      "why": "",
+      "running": [],
+      "steps": [
+        {
+          "name": "implement",
+          "state": "done",
+          "startMs": 1793100821000,
+          "endMs": 1793100960000,
+          "tokens": 1000
+        },
+        {
+          "name": "review",
+          "state": "done",
+          "startMs": 1793100961000,
+          "endMs": 1793101050000,
+          "marks": {
+            "done": 2,
+            "total": 2
+          },
+          "result": "1 major, 2 minor"
+        }
+      ],
+      "diff": ""
+    },
+    {
+      "id": "826",
+      "ref": "#826",
+      "name": "Export runs",
+      "phase": "Done",
+      "stage": "done",
+      "status": "deferred",
+      "rounds": 0,
+      "risk": "normal",
+      "why": "overlaps #824 on runs.ts",
+      "running": [],
+      "steps": [],
+      "diff": ""
+    },
+    {
+      "id": "827",
+      "ref": "#827",
+      "name": "Archive runs",
+      "phase": "Done",
+      "stage": "done",
+      "status": "deferred",
+      "rounds": 0,
+      "risk": "normal",
+      "why": "waits on #824, which did not finish ready",
+      "running": [],
+      "steps": [
+        {
+          "name": "waited",
+          "state": "done",
+          "startMs": 1793100820000,
+          "endMs": 1793101200000,
+          "note": "#824"
+        }
+      ],
+      "diff": ""
+    }
+  ],
+  "usage": {
+    "tokens": 62000,
+    "costUsd": 0.3,
+    "agents": 3
+  },
+  "estimateMs": null,
+  "log": [
+    "11:39:58 #824 review-correctness (codex)",
+    "11:40:00 #824 handoff failed: claude exited 1: overloaded",
+    "11:40:00 #824 handoff2 failed: claude exited 1: overloaded",
+    "11:40:00 run 20261027-113232 finished"
+  ],
+  "writtenAtMs": 1793101500000,
+  "pid": 4242,
+  "countsText": "1 ready · 1 needs you · 2 deferred",
+  "livenessLabel": "finished 11:40 · 1 ready · 1 needs you · 2 deferred"
+}

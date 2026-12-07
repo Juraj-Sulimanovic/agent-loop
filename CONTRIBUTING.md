@@ -29,8 +29,12 @@ Issues and pull requests are welcome.
 4. Use conventional commit messages: `feat: …`, `fix: …`, `docs: …`, `chore: …`.
 5. In the pull request, say what changed, why, and how you tested it.
 
-The loop lives in one place, `scripts/runner.py`, for every tool. `scripts/supersprint.py` is the
-CLI the skills call; `scripts/stacking.py` builds the pull request stacks for the ship skill.
+The loop lives in one place, `scripts/runner.py`, for every tool. `scripts/runmodel.py`, beside it,
+is what a run folder means: the run snapshot the runner keeps in `snapshot.json` and `supersprint.py
+snapshot` prints. Its golden files are `tests/golden/snapshot/`, built from the cases in
+`tests/fixtures/runs/`; after a deliberate change to the snapshot, bump `runmodel.SHAPE` and write
+them again with `UPDATE_GOLDEN=1 python3 -m unittest tests.test_runmodel`. `scripts/supersprint.py`
+is the CLI the skills call; `scripts/stacking.py` builds the pull request stacks for the ship skill.
 
 AI-assisted contributions are fine. You are responsible for what you submit: read it, test it,
 and be ready to explain it.

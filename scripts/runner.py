@@ -42,6 +42,8 @@ RESOLVE_ROUNDS = 6
 HEARTBEAT_SECONDS = 5   # how often a live run refreshes heartbeat.json
 STALE_BEATS = 3         # a heartbeat older than this many intervals is stale
 QUIET_SECONDS = 600     # a live run with no run.json or log change for this long is quiet
+SNAPSHOT_SECONDS = 1.0  # how often a live run looks for changes to write into snapshot.json
+SNAPSHOT_REBUILD_SECONDS = 10  # and rebuilds it anyway: the diff sizes live in the worktrees
 
 
 def render(template: str, /, **values) -> str:
@@ -280,6 +282,7 @@ class Run:
     plan_only: bool = False
     lock: threading.RLock = field(default_factory=threading.RLock)
     heartbeat_seconds: float = field(default_factory=lambda: HEARTBEAT_SECONDS)  # read at build time, so tests can patch it
+    snapshot_seconds: float = field(default_factory=lambda: SNAPSHOT_SECONDS)
 
     @property
     def id(self) -> str:
@@ -359,6 +362,89 @@ class Heartbeat:
     def __exit__(self, *exc) -> None:
         self.stop.set()
         self.thread.join()
+
+
+class SnapshotWriter:
+    """While the loop runs, a background thread keeps `snapshot.json` in the run folder: what the run
+    means (runmodel), for every view. Each tick it looks at the folder; when anything changed (or
+    every SNAPSHOT_REBUILD_SECONDS, for the diff sizes) it builds the snapshot again, and writes it
+    when more than its write time differs, atomically. Leaving the block writes the final state:
+    finished, or stopped when the run ends without a finish time.
+
+    A snapshot that cannot be built or written is logged once and skipped: it never slows or stops
+    the run. The build never holds the run's lock."""
+
+    FILE = "snapshot.json"
+    FINAL_WAIT = 10  # seconds the final write waits for a tick still building
+
+    def __init__(self, run: "Run"):
+        self.run, self.interval = run, run.snapshot_seconds
+        self.stop = threading.Event()
+        self.writing = threading.Lock()  # one write at a time: the thread's tick and the final write share the tmp file
+        self.thread = threading.Thread(target=self._loop, name="supersprint-snapshot", daemon=True)
+        self.builder = None
+        self.sig: str | None = None
+        self.built_at = 0.0
+        self.written: dict | None = None  # the last snapshot written, without its write time
+        self.failing = False
+
+    def tick(self, liveness: str | None = None) -> None:
+        """Build and write the snapshot if the folder changed, or always for the final write."""
+        try:
+            import runmodel  # here, not at the top: runmodel imports this module
+            if self.builder is None:
+                self.builder = runmodel.Builder()
+            sig = runmodel.signature(runmodel.listing(self.run.dir))
+            final = liveness is not None or self.stop.is_set()
+            if not final and sig == self.sig and time.monotonic() - self.built_at < SNAPSHOT_REBUILD_SECONDS:
+                return
+            snap = self.builder.build(self.run.dir, liveness=liveness, pid=os.getpid())
+            self.sig, self.built_at = sig, time.monotonic()
+            if snap is None:
+                return
+            body = {k: v for k, v in snap.items() if k != "writtenAtMs"}
+            if body == self.written:
+                return
+            runmodel.write(self.run.dir, snap)
+            self.written, self.failing = body, False
+        except Exception as e:  # noqa: BLE001 - a missed snapshot must not stop the run
+            if not self.failing:
+                self.failing = True
+                try:
+                    self.run.log(f"snapshot not written: {e}")
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _loop(self) -> None:
+        while True:
+            with self.writing:
+                if self.stop.is_set():
+                    return
+                self.tick()
+            if self.stop.wait(self.interval):
+                return
+
+    def final(self) -> None:
+        """The last write: finished when run.json says so, else stopped (this process is still alive,
+        so the usual rule would say running)."""
+        try:
+            finished = bool(self.run.state().get("finished"))
+        except Exception:  # noqa: BLE001
+            finished = False
+        self.tick(liveness="finished" if finished else "stopped")
+
+    def __enter__(self) -> "SnapshotWriter":
+        self.thread.start()  # its first tick writes the snapshot, so a resumed run never shows the old one
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop.set()
+        self.thread.join(timeout=self.FINAL_WAIT)
+        if self.writing.acquire(timeout=self.FINAL_WAIT):
+            try:
+                self.final()
+            finally:
+                self.writing.release()
 
 
 class TicketStopped(Exception):
@@ -957,7 +1043,7 @@ class Loop:
         prev = arm_stop_signal()
         try:
             self.run.update(started=now(), finished=None, pid=os.getpid())
-            with Heartbeat(self.run.dir, self.run.heartbeat_seconds), StopWatch(self):
+            with Heartbeat(self.run.dir, self.run.heartbeat_seconds), SnapshotWriter(self.run), StopWatch(self):
                 return self._execute()
         finally:
             if prev is not None:

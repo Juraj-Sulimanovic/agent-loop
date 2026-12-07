@@ -1,0 +1,21 @@
+{
+  "about": "a finished run the day before gives the median stage durations: the time left is the longest open ticket",
+  "history": [
+    {
+      "id": "20261026-100000",
+      "started": "2026-10-26T10:00:00",
+      "finished": "2026-10-26T11:00:00",
+      "mtime": "2026-10-26T10:00:00",
+      "files": {
+        "9.plan.prompt.md": "2026-10-26T10:00:00",
+        "9.plan.json": "2026-10-26T10:01:00",
+        "9.implement.prompt.md": "2026-10-26T10:01:00",
+        "9.implement.json": "2026-10-26T10:03:00",
+        "9.review-spec.prompt.md": "2026-10-26T10:03:00",
+        "9.review-spec.json": "2026-10-26T10:06:00",
+        "9.handoff.prompt.md": "2026-10-26T10:06:00",
+        "9.handoff.json": "2026-10-26T10:06:30"
+      }
+    }
+  ]
+}
