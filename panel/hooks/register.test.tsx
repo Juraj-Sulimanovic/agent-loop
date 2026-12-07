@@ -1038,6 +1038,15 @@ test('one row of band is a single line, and it warns when a ticket needs you', a
   const line = await text(band, /agent-loop/)
   expect(line).toMatch(/▓▓▓░░ 10\/16 · #824 review-correctness · 1 needs you · 7m28s/)
   expect(line).not.toMatch(/#825/)
+  expect((await band.find({ type: 'Text', text: /agent-loop/ }))?.props.color).toBe('warning')
+  await band.unmount()
+})
+
+test('one row of band for a plain running run is in the running colour', async ($, on) => {
+  await start($, on)
+  const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
+  expect(await text(band, /agent-loop/)).not.toMatch(/needs you|quiet|stopped|finished/)
+  expect((await band.find({ type: 'Text', text: /agent-loop/ }))?.props.color).toBe('suggestion')
   await band.unmount()
 })
 
@@ -1051,7 +1060,9 @@ test('a ticket that comes to need you, and a run that finishes, are notified onc
   expect(notes).toEqual(['#826 needs you'])
   fx.finished = '2026-10-27T11:41:00'
   await clock.advance(5000)
-  expect(notes).toEqual(['#826 needs you', 'Run 20261027-113232 finished'])
+  expect(notes).toEqual(['#826 needs you', 'Run 20261027-113232 finished · 1 ready · 1 needs you'])
+  await clock.advance(5000)
+  expect(notes).toHaveLength(2)
 })
 
 test('a ticket that already needs you when the session starts is not announced', async ($, on) => {
@@ -1104,4 +1115,148 @@ test('a finished run older than half an hour leaves the band', async ($, on) => 
   const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
   expect((await band.find({ type: 'Text' }))?.text).toBe('engine band')
   await band.unmount()
+})
+
+const NEEDS_826 = { ref: '#826', name: 'Export runs', stage: 'done', status: 'needs-human', why: 'overlaps #824 on runs.ts' }
+const bandLine = async (band: any) => (await band.find({ type: 'Text', text: /agent-loop/ })) as { text: string; props: Record<string, unknown> } | undefined
+
+test('one row of band for a finished run says finished and what it came to, with no empty field', async ($, on) => {
+  await start($, on, f => {
+    f.finished = '2026-10-27T11:39:59'
+    f.tickets['824'] = { ...f.tickets['824'], stage: 'done', status: 'needs-human', why: 'still failing review after 2 fix round(s)' }
+    f.tickets['827'] = { ...f.tickets['827'], stage: 'done', status: 'deferred', why: 'waits on #824, which did not finish ready' }
+  })
+  const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
+  const line = await bandLine(band)
+  expect(line?.text).toMatch(/^agent-loop ▓+░* \d+\/\d+ · finished · 1 ready · 1 needs you · 2 deferred · 7m27s$/)
+  expect(line?.text).not.toMatch(/·\s+·/)
+  expect(line?.props.color).toBe('warning') // a ticket needs the person
+  await band.unmount()
+})
+
+test('one row of band names a quiet run in the warning colour', async ($, on) => {
+  await start($, on, f => {
+    f.now = at('12:00:00')
+  })
+  const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
+  const line = await bandLine(band)
+  expect(line?.text).toMatch(/ · quiet for 20m · /)
+  expect(line?.text).not.toMatch(/agents may still be working/)
+  expect(line?.props.color).toBe('warning')
+  await band.unmount()
+})
+
+test('one row of band names a stopped run and how to resume it, in the error colour', async ($, on) => {
+  await start($, on, f => {
+    f.beatAgeMs = 60_000
+    f.pidAlive = false
+    f.tickets['826'] = NEEDS_826 // stopped wins over needs-you: error, not warning
+  })
+  const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
+  const line = await bandLine(band)
+  expect(line?.text).toMatch(/ · stopped · 1 needs you · [0-9hms]+ · resume: agentloop\.py run --resume 20261027-113232 --detach$/) // needs-you before the long hint, which is cut first
+  expect(line?.text).not.toMatch(/left/) // a stopped run is not moving: no time left
+  expect(line?.props.color).toBe('error')
+  await band.unmount()
+})
+
+test('a narrow one-line band puts the state and needs-you first, so the time left is cut first', async ($, on) => {
+  await start($, on, f => {
+    f.now = at('12:00:00')
+    f.tickets['826'] = NEEDS_826
+    const base = Date.parse('2026-10-26T10:00:00Z')
+    const file = (name: string, ms: number) => ({ name, mtimeMs: base + ms })
+    f.history = [
+      {
+        id: '20261026-100000',
+        started: '2026-10-26T10:00:00',
+        finished: '2026-10-26T11:00:00',
+        mtimeMs: base,
+        files: [
+          file('9.plan.prompt.md', 0),
+          file('9.plan.json', 60_000),
+          file('9.implement.prompt.md', 60_000),
+          file('9.implement.json', 180_000),
+          file('9.review-spec.prompt.md', 180_000),
+          file('9.review-spec.json', 360_000),
+          file('9.handoff.prompt.md', 360_000),
+          file('9.handoff.json', 390_000),
+        ],
+      },
+    ]
+  })
+  const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
+  const line = await bandLine(band)
+  expect(line?.text).toMatch(/^agent-loop ▓+░* \d+\/\d+ · quiet for 20m · 1 needs you · 27m28s · ~\S+ left$/)
+  expect(line?.props.wrap).toBe('truncate-end')
+  await band.unmount()
+})
+
+test('a past run open in the pane leaves the band and the notifications on the newest run', async ($, on) => {
+  const clock = await start($, on, f => {
+    const t0 = at('10:00:00')
+    f.history = [
+      {
+        id: '20261027-100000',
+        started: '2026-10-27T10:00:00',
+        finished: '2026-10-27T10:20:00',
+        mtimeMs: t0,
+        files: [{ name: 'run.json', mtimeMs: t0 }],
+      },
+    ]
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'key-place-runs' })
+  await ui.press({ key: 'r:20261027-100000' })
+  expect(await text(ui, /run 20261027-100000/)).toMatch(/finished/)
+  const band = await $.ui.mount({ ...BAND(1), surface: 'terminal' })
+  expect((await bandLine(band))?.text).toMatch(/#824 review-correctness/)
+  fx.tickets['826'] = NEEDS_826
+  await clock.advance(1000)
+  expect(notes).toEqual(['#826 needs you'])
+  expect(await text(ui, /run 20261027-100000/)).toMatch(/finished/) // the pane still shows the past run
+  expect((await bandLine(band))?.text).toMatch(/1 needs you/)
+  await band.unmount()
+  await ui.unmount()
+})
+
+test('a reload repeats no announcement, and announces what changed while it reloaded', async ($, on) => {
+  const clock = await start($, on)
+  fx.tickets['826'] = NEEDS_826 // happens while the panel reloads: no tick sees it
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  expect(notes).toEqual(['#826 needs you'])
+  await clock.advance(1000)
+  expect(notes).toEqual(['#826 needs you'])
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await clock.advance(1000)
+  expect(notes).toEqual(['#826 needs you'])
+  fx.finished = '2026-10-27T11:41:00'
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  expect(notes).toEqual(['#826 needs you', 'Run 20261027-113232 finished · 1 ready · 1 needs you'])
+})
+
+test('a run that starts while the session watches announces a ticket that needs you at once', async ($, on) => {
+  const clock = await start($, on, f => {
+    f.hasRun = false
+  })
+  fx.hasRun = true
+  fx.tickets['826'] = NEEDS_826
+  await clock.advance(5000)
+  expect(notes).toEqual(['#826 needs you'])
+  await clock.advance(5000)
+  expect(notes).toEqual(['#826 needs you'])
+})
+
+test('a refresh that finds no run for a moment does not announce the same tickets again', async ($, on) => {
+  const clock = await start($, on)
+  fx.tickets['826'] = NEEDS_826
+  await clock.advance(1000)
+  expect(notes).toEqual(['#826 needs you'])
+  fx.hasRun = false // the run folder could not be read, once
+  await clock.advance(5000)
+  fx.hasRun = true
+  await clock.advance(5000)
+  await clock.advance(5000)
+  expect(notes).toEqual(['#826 needs you'])
 })

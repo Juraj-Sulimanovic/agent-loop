@@ -3,6 +3,23 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org/); before 1.0, a
 minor version can change configuration keys, and its entry says how to update.
 
+## Unreleased
+
+### Changed
+
+- **The panel's band and notifications follow the newest run.** Opening a past run from the Runs
+  screen changes only the pane: the band keeps showing the live run, and its tickets are still
+  announced.
+- **The one-line band names the run's state.** A quiet run reads `quiet for 20m`, a stopped run
+  `stopped · resume: agentloop.py run --resume <id> --detach` (in the error colour), and a finished
+  run `finished · 1 ready · 1 needs you · 2 deferred`. A field with no text is left out, so the line
+  never shows an empty field between separators. The line is in the warning colour while a ticket
+  needs you or the run is quiet.
+- **The "finished" notification carries the counts:** `Run <id> finished · 1 ready · 1 needs you`.
+  A count of zero is left out, here and in the pane header.
+- **What the panel announced is kept in session state.** A reload of the panel repeats no
+  notification, and announces a ticket that came to need you while it reloaded.
+
 ## 0.11.0 (2026-12-07)
 
 One engine and four skills. Released together with the reworked panel.

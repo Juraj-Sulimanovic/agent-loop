@@ -1,12 +1,12 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, UiPressArgument } from 'claude-code'
 
-import type { Factory, Nav, NavItem, Place, Snapshot } from '../types'
+import type { Announced, Nav, NavItem, Place, Snapshot } from '../types'
 
 import { actionById, type ActionCtx } from './actions'
 import { back, boardKey, EMPTY, escaped, focused, kindOf, moved, opened, rows, screen, shipKey, top } from './nav'
 import { forget, load, loadDetail, loadFactory } from './reader'
-import { band, pane } from './views'
+import { band, countsText, pane } from './views'
 import type { Act } from './views'
 
 // A live view of the newest agent-loop run in this project. reader.ts turns the run folder into a
@@ -19,7 +19,9 @@ const IDLE_MS = 5000 // a finished or stopped run, or none, every five
 const BAND_AFTER_MS = 30 * 60 * 1000 // the band shows a finished or stopped run this long, then makes way
 
 // Change a tag when its value changes shape: it declines what an earlier version stored.
-const snapshot = atom({ plugin: 'agent-loop', key: 'snapshot' } as const, null, { shape: 'snapshot-7' })
+const snapshot = atom({ plugin: 'agent-loop', key: 'snapshot' } as const, null, { shape: 'snapshot-7' }) // the run the pane shows
+const newest = atom({ plugin: 'agent-loop', key: 'newest' } as const, null, { shape: 'newest-1' }) // the live run: band and notifications
+const announced = atom({ plugin: 'agent-loop', key: 'announced' } as const, null, { shape: 'announced-1' })
 const nav = atom({ plugin: 'agent-loop', key: 'nav' } as const, EMPTY, { shape: 'nav-2' })
 const detail = atom({ plugin: 'agent-loop', key: 'detail' } as const, null, { shape: 'detail-1' })
 const factory = atom({ plugin: 'agent-loop', key: 'factory' } as const, null, { shape: 'factory-1' })
@@ -29,7 +31,6 @@ let lastLoad = 0
 let inFlight: Promise<void> | null = null // a slow refresh (git in many worktrees) must not overlap the next
 let factoryAt = 0
 const FACTORY_MS = 10_000 // the board, past runs and ship list: slow, and not on the run's one-second tick
-let noted: { runId: string; needs: Set<string>; finished: boolean } | null = null // what the last refresh already told the person
 
 // The detail of what is open, read again: on each refresh while it shows, and when it opens.
 async function refreshDetail($: EngineInterface) {
@@ -40,19 +41,24 @@ async function refreshDetail($: EngineInterface) {
   if (JSON.stringify(before) !== JSON.stringify(next)) await update($, detail, () => next)
 }
 
+// Two snapshots: the newest run, which the band and the notifications follow, and the run the pane
+// shows. They are the same read unless a past run is open; a past run is finished, so the reader's
+// caches make reading it again cheap.
 async function refresh($: EngineInterface, force: boolean) {
-  const before = await read($, snapshot)
+  const before = await read($, newest)
   const now = await $.clock.now()
   const isLive = before?.liveness === 'running' || before?.liveness === 'quiet'
   if (!force && !isLive && now - lastLoad < IDLE_MS) return
   lastLoad = now
   const n = await read($, nav)
-  const next = await load($, n.viewRun)
-  if (JSON.stringify(before) !== JSON.stringify(next)) await update($, snapshot, () => next)
-  await openOnStart($, next)
+  const live = await load($, null)
+  const viewed = n.viewRun ? await load($, n.viewRun) : live
+  if (JSON.stringify(before) !== JSON.stringify(live)) await update($, newest, () => live)
+  if (JSON.stringify(await read($, snapshot)) !== JSON.stringify(viewed)) await update($, snapshot, () => viewed)
+  await openOnStart($, live)
   await refreshDetail($)
   await refreshFactory($)
-  await notify($, before, next)
+  await notify($, live)
 }
 
 // The board, the past runs and what is ready to ship. Only while one of those screens shows, and
@@ -63,25 +69,41 @@ async function refreshFactory($: EngineInterface, force = false) {
   const now = await $.clock.now()
   if (!force && now - factoryAt < FACTORY_MS) return
   factoryAt = now
-  const next = await loadFactory($, await read($, snapshot))
+  const next = await loadFactory($, await read($, newest)) // "In a run" is the live run, whatever the pane shows
   if (next) await update($, factory, () => next)
 }
 
-// One notification when a ticket newly needs the person, and one when the run finishes. The first
-// look at a run says nothing: opening a session must not announce what was already true.
-async function notify($: EngineInterface, before: Snapshot | null, next: Snapshot | null) {
-  if (!next) return
-  const needs = new Set(next.tickets.filter(t => t.status === 'needs-human').map(t => t.id))
-  const finished = next.liveness === 'finished'
-  const prev = noted
-  noted = { runId: next.runId, needs, finished }
-  if (!before || !prev || prev.runId !== next.runId) return
-  const fresh = [...needs].filter(id => !prev.needs.has(id))
+// One notification when a ticket of the newest run newly needs the person, and one when that run
+// finishes. What was announced is kept in session state, so a reload of the panel announces only
+// what changed meanwhile. The session's first look says nothing: opening a session must not
+// announce what was already true.
+async function notify($: EngineInterface, next: Snapshot | null) {
+  const before = await read($, announced)
+  // A read that finds no run mid-session (run.json caught mid-write after a reload) keeps the
+  // record: dropping it would announce the same run's tickets again on the next tick.
+  if (!next && before !== null) return
+  const now: Announced = {
+    runId: next?.runId ?? null,
+    needs: next ? next.tickets.filter(t => t.status === 'needs-human').map(t => t.id) : [],
+    finished: next?.liveness === 'finished',
+  }
+  // Written before anything is raised: a reload in the middle never announces twice.
+  if (JSON.stringify(before) !== JSON.stringify(now)) await update($, announced, () => now)
+  if (before === null || !next) return
+  let prev: Pick<Announced, 'needs' | 'finished'> = before
+  if (before.runId !== next.runId) {
+    // Another run. Live at first sight, the session saw it start: track it from empty, so a ticket
+    // that needs the person in its first seconds is announced. Already over (a project switch, say):
+    // its first look is quiet, like a session's.
+    if (next.liveness !== 'running' && next.liveness !== 'quiet') return
+    prev = { needs: [], finished: false }
+  }
+  const fresh = now.needs.filter(id => !prev.needs.includes(id))
   if (fresh.length) {
     const names = fresh.map(id => next.tickets.find(t => t.id === id)?.ref ?? `#${id}`)
     await $.ui.notify(`${names.join(', ')} ${fresh.length === 1 ? 'needs' : 'need'} you`)
   }
-  if (finished && !prev.finished) await $.ui.notify(`Run ${next.runId} finished`)
+  if (now.finished && !prev.finished) await $.ui.notify([`Run ${next.runId} finished`, countsText(next)].filter(Boolean).join(' · '))
 }
 
 // The run seen at the last refresh; undefined until the session's first look.
@@ -214,7 +236,7 @@ export const register: Register = on => {
     await $.command.register({ name: 'agent-loop-panel', description: 'Show the live progress of the agent-loop run' })
     forget()
     seen = undefined // the run already there is not a start
-    noted = null
+    // What was announced stays: it is session state, and this hook runs again at a hot reload.
     factoryAt = 0
     await tick($, true)
     $.clock.every(TICK_MS, () => void tick($))
@@ -256,9 +278,10 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // The band above the prompt: compact, at the bottom in every layout.
+  // The band above the prompt: compact, at the bottom in every layout. It follows the newest run,
+  // whatever the pane shows.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    const s = await read($, snapshot)
+    const s = await read($, newest)
     const now = await $.clock.now()
     const isLive = s !== null && (s.liveness === 'running' || s.liveness === 'quiet')
     const isRecent = s !== null && (isLive || now - (s.finishedMs ?? s.lastChangeMs) < BAND_AFTER_MS)

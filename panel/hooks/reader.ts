@@ -59,14 +59,15 @@ type Parsed = { dir: string; sig: string; run: RunJson; entries: Map<string, Ent
 const cache: {
   stateDir?: string | null
   newest?: { name: string; mtimeMs: number; at: number }
-  parsed?: Parsed
+  parsed: Map<string, Parsed> // by run folder: the newest run and the one the pane shows, the last used last
   diffs: Map<string, { at: number; value: string }>
+  // The four below are keyed by `<run dir>/<file>`: a ticket run again in a later run has the same file names.
   results: Map<string, { mtimeMs: number; summary: string }> // finished plan and review-round files, summed up
   usage: Map<string, { mtimeMs: number; usage: Reported | null }> // what each finished agent reported
   tools: Map<string, string | undefined> // each agent log's tool, from its header
   tails: Map<string, { size: number; activity: Omit<RunningAgent, 'label' | 'startMs'> }>
   medians?: { at: number; dir: string; values: Record<string, number> }
-} = { diffs: new Map(), results: new Map(), usage: new Map(), tools: new Map(), tails: new Map() }
+} = { parsed: new Map(), diffs: new Map(), results: new Map(), usage: new Map(), tools: new Map(), tails: new Map() }
 
 // The `usage` the runner saves on an agent's result file (adapters.usage_of): reported numbers only.
 type Reported = {
@@ -85,7 +86,7 @@ const tokensOf = (u: Reported) => (u.inputTokens ?? 0) + (u.outputTokens ?? 0) +
 export function forget() {
   cache.stateDir = undefined
   cache.newest = undefined
-  cache.parsed = undefined
+  cache.parsed.clear()
   cache.diffs.clear()
   cache.results.clear()
   cache.usage.clear()
@@ -99,7 +100,8 @@ export function forget() {
 const isResult = (name: string) => /^[^.]+\.[^.]+\.json$/.test(name) && !/\.(round\d+|checks)\.json$/.test(name)
 
 async function reported($: EngineInterface, dir: string, entry: Entry): Promise<Reported | null> {
-  const known = cache.usage.get(entry.name)
+  const key = `${dir}/${entry.name}`
+  const known = cache.usage.get(key)
   if (known && known.mtimeMs === entry.mtimeMs) return known.usage
   let usage: Reported | null = null
   try {
@@ -108,21 +110,22 @@ async function reported($: EngineInterface, dir: string, entry: Entry): Promise<
   } catch {
     usage = null
   }
-  cache.usage.set(entry.name, { mtimeMs: entry.mtimeMs, usage })
+  cache.usage.set(key, { mtimeMs: entry.mtimeMs, usage })
   return usage
 }
 
 // What a running agent is doing: its log's tool (from the header, read once) and the tail's events.
 // Only the tail is read, and again only when the log has grown.
 async function activity($: EngineInterface, dir: string, entry: Entry, learned: Map<string, number>) {
-  const known = cache.tails.get(entry.name)
+  const key = `${dir}/${entry.name}`
+  const known = cache.tails.get(key)
   if (known && known.size === entry.size) return known.activity
-  if (cache.tools.get(entry.name) === undefined) {
+  if (cache.tools.get(key) === undefined) {
     // read again until the header is there: a log just created may still be empty
     const head = await $.fs.read(`${dir}/${entry.name}`, { offset: 0, length: 512 }).catch(() => '')
-    cache.tools.set(entry.name, toolOf(String(head)))
+    cache.tools.set(key, toolOf(String(head)))
   }
-  const tool = cache.tools.get(entry.name)
+  const tool = cache.tools.get(key)
   let evs: Record<string, any>[] = []
   for (const bytes of [TAIL_BYTES, LONG_TAIL_BYTES]) {
     const offset = Math.max(0, entry.size - bytes)
@@ -139,7 +142,7 @@ async function activity($: EngineInterface, dir: string, entry: Entry, learned: 
     ...(got.contextTokens !== undefined ? { contextTokens: got.contextTokens } : {}),
     ...(got.contextTokens !== undefined && window ? { contextPct: Math.min(100, Math.round((got.contextTokens / window) * 100)) } : {}),
   }
-  cache.tails.set(entry.name, { size: entry.size, activity: result })
+  cache.tails.set(key, { size: entry.size, activity: result })
   return result
 }
 
@@ -153,7 +156,8 @@ const PICK_EVERY_MS = 5000 // how often to look for a newer run than the one sho
 
 // What a finished step came to, in a few words: a plan's files, a review round's findings.
 async function summarize($: EngineInterface, dir: string, entry: Entry): Promise<string> {
-  const known = cache.results.get(entry.name)
+  const key = `${dir}/${entry.name}`
+  const known = cache.results.get(key)
   if (known && known.mtimeMs === entry.mtimeMs) return known.summary
   let summary = ''
   try {
@@ -169,7 +173,7 @@ async function summarize($: EngineInterface, dir: string, entry: Entry): Promise
   } catch {
     summary = ''
   }
-  cache.results.set(entry.name, { mtimeMs: entry.mtimeMs, summary })
+  cache.results.set(key, { mtimeMs: entry.mtimeMs, summary })
   return summary
 }
 
@@ -312,16 +316,29 @@ async function readParsed($: EngineInterface, dir: string): Promise<Parsed | nul
     .sort()
     .join('|')
   const entries = new Map(listing.filter(e => e.kind === 'file').map(e => [e.name, { name: e.name, size: e.size, mtimeMs: e.mtimeMs }]))
-  if (cache.parsed?.dir === dir && cache.parsed.sig === sig) return { ...cache.parsed, entries } // only the heartbeat moved
+  const known = cache.parsed.get(dir)
+  if (known && known.sig === sig) return keep({ ...known, entries }) // only the heartbeat moved
   let run: RunJson
   try {
     run = JSON.parse(await $.fs.read(`${dir}/run.json`))
   } catch {
-    return cache.parsed?.dir === dir ? cache.parsed : null // caught mid-write on an old runner; the next refresh reads it
+    return known ? keep(known) : null // caught mid-write on an old runner; the next refresh reads it
   }
   const log = (await $.fs.read(`${dir}/log.txt`).catch(() => '')).split('\n').filter(Boolean)
-  cache.parsed = { dir, sig, run, entries, log }
-  return cache.parsed
+  return keep({ dir, sig, run, entries, log })
+}
+
+// Two runs are read on each refresh at most: the newest, and a past one the pane shows. Keep the
+// two used last; an older one is read again if it is opened again.
+const PARSED_KEPT = 2
+function keep(p: Parsed): Parsed {
+  cache.parsed.delete(p.dir)
+  cache.parsed.set(p.dir, p)
+  for (const dir of cache.parsed.keys()) {
+    if (cache.parsed.size <= PARSED_KEPT) break
+    cache.parsed.delete(dir)
+  }
+  return p
 }
 
 async function pidAlive($: EngineInterface, pid: number | undefined): Promise<boolean> {
@@ -555,7 +572,7 @@ export async function load($: EngineInterface, viewRun?: string | null): Promise
     counts,
     tickets,
     usage: total,
-    estimateMs: timeLeft(tickets, medians, now),
+    estimateMs: isLive ? timeLeft(tickets, medians, now) : null, // a run that is not moving has no time left
     log: log.slice(-4).map(line => line.replace(/^\d{4}-\d\d-\d\dT/, '')),
   }
 }
@@ -730,7 +747,7 @@ let lastDetail: { sig: string; at: number; detail: Detail | null } | null = null
 
 // The detail of what the person opened, in the run shown: null when it is not in that run.
 export async function loadDetail($: EngineInterface, item: NavItem, s: Snapshot): Promise<Detail | null> {
-  const p = cache.parsed
+  const p = [...cache.parsed.values()].find(x => (x.run.id ?? x.dir.slice(x.dir.lastIndexOf('/') + 1)) === s.runId)
   const row = s.tickets.find(t => t.id === item.id)
   if (!p || !row) return null
   const prefix = item.kind === 'ticket' ? `${item.id}.` : `${item.id}.${item.label}.`

@@ -55,13 +55,39 @@ const clock = (ms: number) => {
 
 export const livenessColor: Record<Liveness, string> = { running: 'suggestion', quiet: 'warning', stopped: 'error', finished: 'success' }
 
+const needsText = (n: number) => (n ? `${n} need${n === 1 ? 's' : ''} you` : '')
+
+// What the run came to: "1 ready · 1 needs you · 2 deferred", zero parts left out. The pane header,
+// the band and the finished notification all say it this way.
+export function countsText(s: Snapshot): string {
+  const c = s.counts
+  return [c.ready ? `${c.ready} ready` : '', needsText(c.needsHuman), c.deferred ? `${c.deferred} deferred` : ''].filter(Boolean).join(' · ')
+}
+
+const resumeHint = (s: Snapshot) => `stopped · resume: agentloop.py run --resume ${s.runId} --detach`
+
 export function livenessLabel(s: Snapshot): string {
   if (s.liveness === 'running') return 'running'
   if (s.liveness === 'quiet') return `quiet for ${short(s.nowMs - s.lastChangeMs)} (agents may still be working)`
-  if (s.liveness === 'stopped') return `stopped · resume: agentloop.py run --resume ${s.runId} --detach`
-  const c = s.counts
-  const parts = [`${c.ready} ready`, c.needsHuman ? `${c.needsHuman} need${c.needsHuman === 1 ? 's' : ''} you` : '', c.deferred ? `${c.deferred} deferred` : '']
-  return `finished ${s.finishedMs ? clock(s.finishedMs) : ''} · ${parts.filter(Boolean).join(' · ')}`
+  if (s.liveness === 'stopped') return resumeHint(s)
+  return [`finished${s.finishedMs ? ` ${clock(s.finishedMs)}` : ''}`, countsText(s)].filter(Boolean).join(' · ')
+}
+
+// The run's state in the one-line band, where it takes the busiest ticket's place: empty while it
+// plainly runs.
+function bandState(s: Snapshot): string {
+  if (s.liveness === 'quiet') return `quiet for ${short(s.nowMs - s.lastChangeMs)}`
+  if (s.liveness === 'stopped') return 'stopped' // its resume command goes last on the line: it is cut first
+  if (s.liveness === 'finished') return ['finished', countsText(s)].filter(Boolean).join(' · ')
+  return ''
+}
+
+// The band's colour: error for a stopped run, warning while a ticket needs the person or the run
+// is quiet, else the liveness colour.
+function bandTone(s: Snapshot): string {
+  if (s.liveness === 'stopped') return 'error'
+  if (s.counts.needsHuman > 0 || s.liveness === 'quiet') return 'warning'
+  return livenessColor[s.liveness]
 }
 
 export const icon = (t: TicketRow) =>
@@ -145,23 +171,26 @@ function ticketLine(el: ElementTable, t: TicketRow, s: Snapshot, mark = '') {
   )
 }
 
-// The band above the prompt: a header line and one line per ticket, as many as fit.
+// The band above the prompt: a header line and one line per ticket, as many as fit. With one row,
+// a single line in priority order, so the terminal cuts the end first: a stopped run's resume
+// command, the time left, then the elapsed time.
+// A field with no text is left out: separators never surround nothing.
 export function band(el: ElementTable, s: Snapshot, maxRows: number) {
   const { Box, Text } = el
-  const alert = s.counts.needsHuman > 0
-  const tone = alert ? 'warning' : livenessColor[s.liveness]
+  const tone = bandTone(s)
   if (maxRows <= 1) {
-    const needs = alert ? ` · ${s.counts.needsHuman} need${s.counts.needsHuman === 1 ? 's' : ''} you` : ''
-    const left = s.estimateMs ? ` · ~${short(s.estimateMs)} left` : ''
+    const fields = [
+      miniBar(s.progress.done, s.progress.total),
+      bandState(s) || busiest(s),
+      s.liveness === 'finished' ? '' : needsText(s.counts.needsHuman), // a finished line already counts them
+      elapsed(s),
+      s.estimateMs ? `~${short(s.estimateMs)} left` : '',
+      s.liveness === 'stopped' ? `resume: agentloop.py run --resume ${s.runId} --detach` : '',
+    ]
     return (
-      <Text wrap="truncate-end" color={alert ? 'warning' : undefined}>
+      <Text wrap="truncate-end" color={tone}>
         <Text bold>agent-loop</Text>
-        <Text color={tone}>
-          {' '}
-          {miniBar(s.progress.done, s.progress.total)} · {busiest(s)}
-          {needs} · {elapsed(s)}
-          {left}
-        </Text>
+        <Text color={tone}> {fields.filter(Boolean).join(' · ')}</Text>
       </Text>
     )
   }

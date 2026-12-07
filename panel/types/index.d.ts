@@ -178,10 +178,20 @@ export type AgentDetail = {
 
 export type Detail = TicketDetail | AgentDetail
 
+// What the panel has told the person about the newest run: kept in session state, so a reload of
+// the panel neither repeats an announcement nor loses an event that happened meanwhile.
+export type Announced = {
+  runId: string | null // null: the session looked and found no run
+  needs: string[] // ticket ids already announced as needing the person
+  finished: boolean // the run's finish was announced (or already true at the first look)
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'agent-loop': {
-      snapshot: Shaped<Snapshot | null>
+      snapshot: Shaped<Snapshot | null> // the run the pane shows: the newest, or a past run opened from Runs
+      newest: Shaped<Snapshot | null> // the newest run: the band, the notifications and the pane opening on a start
+      announced: Shaped<Announced | null>
       nav: Shaped<Nav>
       detail: Shaped<Detail | null>
       factory: Shaped<Factory | null>
