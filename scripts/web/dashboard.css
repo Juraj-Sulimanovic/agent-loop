@@ -1,0 +1,103 @@
+/* The supersprint dashboard. Hand-written, no build step, nothing from the internet. */
+
+:root {
+  --bg: #fbfbfa;
+  --fg: #1d1f21;
+  --dim: #6b7075;
+  --line: #e2e3e5;
+  --focus: #e8eef8;
+  --accent: #2463c7;
+  --ok: #1d8045;
+  --warning: #a86200;
+  --error: #c4302b;
+  --track: #e6e7e9;
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #17181a;
+    --fg: #e4e5e7;
+    --dim: #8b9096;
+    --line: #2c2e31;
+    --focus: #22303f;
+    --accent: #6aa5ff;
+    --ok: #4cc27a;
+    --warning: #e3a43c;
+    --error: #ff6b63;
+    --track: #2c2e31;
+  }
+}
+
+* { box-sizing: border-box; }
+
+html { scroll-padding-bottom: 3.5em; } /* the focused row stays above the key bar */
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+main { max-width: 1400px; margin: 0 auto; padding: 16px 20px 64px; }
+
+header { border-bottom: 1px solid var(--line); padding-bottom: 8px; margin-bottom: 12px; }
+h1 { font-size: 16px; margin: 0 0 2px; }
+h2 { font-size: 13px; font-weight: 600; margin: 16px 0 4px; color: var(--dim); text-transform: none; }
+
+.notice {
+  border: 1px solid var(--warning);
+  color: var(--warning);
+  padding: 6px 10px;
+  margin: 0 0 12px;
+  border-radius: 4px;
+}
+.notice.tone-error { border-color: var(--error); color: var(--error); }
+
+.line, .cells { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.row { padding: 1px 6px; border-left: 3px solid transparent; border-radius: 2px; }
+.row.focusable { cursor: pointer; }
+.row.focusable:hover { background: color-mix(in srgb, var(--focus) 60%, transparent); }
+.row.focused { background: var(--focus); border-left-color: var(--accent); }
+.children { margin-left: 2ch; }
+.children .row:not(.focusable) { padding-left: 8px; }
+
+.with-bar { display: grid; grid-template-columns: 14ch 1fr; gap: 12px; align-items: center; }
+.bar { position: relative; height: 8px; background: var(--track); border-radius: 4px; overflow: hidden; }
+.bar > .fill { height: 100%; background: var(--fg); opacity: 0.55; border-radius: 4px; transition: width 0.3s; }
+.bar.tone-accent > .fill { background: var(--accent); opacity: 1; }
+.bar.tone-ok > .fill { background: var(--ok); opacity: 1; }
+.bar.tone-warning > .fill { background: var(--warning); opacity: 1; }
+.bar.tone-error > .fill { background: var(--error); opacity: 1; }
+.bar.running > .fill { width: 30%; animation: run 1.4s ease-in-out infinite; }
+@keyframes run { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+@media (prefers-reduced-motion: reduce) { .bar.running > .fill { animation: none; width: 100%; opacity: 0.4; } }
+
+.section-phases .rows { max-width: 60ch; }
+.section-run .rows { max-width: 100%; }
+
+.tone-accent { color: var(--accent); }
+.tone-ok { color: var(--ok); }
+.tone-warning { color: var(--warning); }
+.tone-error { color: var(--error); }
+.tone-dim { color: var(--dim); }
+.bold { font-weight: 700; }
+
+footer {
+  position: fixed; left: 0; right: 0; bottom: 0;
+  background: var(--bg); border-top: 1px solid var(--line);
+  padding: 6px 20px; color: var(--dim);
+}
+footer kbd { font: inherit; color: var(--fg); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; margin-right: 4px; }
+footer .key { margin-right: 16px; }
+footer .status { float: right; }
+
+/* A narrow window leaves out cost, then tokens, then the context bar, then the model; names last.
+   The widths are about 110, 100, 90 and 80 monospace columns. */
+@media (max-width: 66em) { [data-drop="1"] { display: none; } }
+@media (max-width: 60em) { [data-drop="2"] { display: none; } }
+@media (max-width: 54em) { [data-drop="3"] { display: none; } }
+@media (max-width: 48em) { [data-drop="4"] { display: none; } }
+@media (max-width: 48em) { .with-bar { grid-template-columns: 1fr; gap: 2px; } main { padding: 10px 10px 64px; } }

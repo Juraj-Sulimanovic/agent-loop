@@ -142,6 +142,12 @@ def _write(path: Path, text: str, when) -> None:
     os.utime(path, ns=(t, t))
 
 
+def write_at(path: Path, text: str, when) -> None:
+    """Write a file of a run folder with the mtime of `when` (a local ISO time or epoch ms), as the
+    runner would have at that moment: for a test that changes a folder after materialize."""
+    _write(path, text, when)
+
+
 def materialize(case: dict, root: Path) -> Path:
     """Write the case's state folder under `root`; returns the run folder. Call inside pinned_utc()."""
     case = copy.deepcopy(case)

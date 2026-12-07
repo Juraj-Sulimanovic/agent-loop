@@ -36,6 +36,15 @@ snapshot` prints. Its golden files are `tests/golden/snapshot/`, built from the 
 them again with `UPDATE_GOLDEN=1 python3 -m unittest tests.test_runmodel`. `scripts/supersprint.py`
 is the CLI the skills call; `scripts/stacking.py` builds the pull request stacks for the ship skill.
 
+`scripts/screens.py` is the screen model: the panel's screens as plain data (rows of cells with
+tones, bars and drop priorities), behind a `Session` that takes keys and clicks and refreshes. It
+never reads files or runs processes itself; its tests (`tests/test_screens.py`) drive a session over
+fixture run folders with a fake clock. `scripts/dashboard.py` is `supersprint.py serve`: a
+standard-library HTTP server on 127.0.0.1 with a per-start token, which serves the hand-written page
+in `scripts/web/` (HTML, CSS and plain JavaScript, no build step, nothing loaded from the internet).
+The page draws any screen generically, so new screens are built in `screens.py`, not in the page.
+Keep the wording in `screens.py` in step with `panel/hooks/views.tsx`.
+
 AI-assisted contributions are fine. You are responsible for what you submit: read it, test it,
 and be ready to explain it.
 

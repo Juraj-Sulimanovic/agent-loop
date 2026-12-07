@@ -1,0 +1,463 @@
+"""The web dashboard: `supersprint.py serve`, a local server and one static page that show a
+project's runs live, from the screen model (`screens.py`).
+
+Safety, because the page can see the code and will be able to act on runs:
+
+- it listens on 127.0.0.1 only;
+- each start makes a random token; the printed address carries it, the first load turns it into a
+  same-site, HTTP-only cookie named for the port, and any request without it is refused;
+- a Host header that is not the loopback address and port is refused (against DNS rebinding);
+- changes are POST only, with a JSON body and, when the browser sends one, a loopback Origin;
+- no CORS headers are ever sent, and the page loads nothing from the internet.
+
+One server per project: its port, token and process id are in `<state>/dashboard.json`, so a
+second `serve` finds the live one. The page (`web/`) renders any screen generically; it gets the
+screen over a server-sent events stream and sends keys and clicks as small POSTs, each answered with
+the new screen. Standard library only.
+"""
+
+from __future__ import annotations
+
+import errno
+import hmac
+import http.client
+import json
+import os
+import secrets
+import signal
+import socket
+import sys
+import threading
+import time
+import webbrowser
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Callable
+from urllib.parse import parse_qs, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import runmodel  # noqa: E402
+import runner  # noqa: E402
+import screens  # noqa: E402
+
+HOST = "127.0.0.1"
+DEFAULT_PORT = 7341
+RECORD = "dashboard.json"
+LOG = "dashboard.log"
+WEB = Path(__file__).resolve().parent / "web"
+STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
+          "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
+          "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8")}
+LIVE_EVERY = 1.0  # seconds between refreshes while the run is live: elapsed times move
+IDLE_EVERY = 3.0  # otherwise: enough to notice a run that starts
+KEEP_SESSION = 60.0  # seconds a tab's session outlives its stream, for a reconnect
+MAX_BODY = 64 * 1024
+HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'",
+}
+
+# The outside world, patched in tests.
+open_browser: Callable[[str], object] = webbrowser.open
+kill: Callable[[int, int], None] = os.kill
+
+
+class Tab:
+    """One browser tab: its session, a lock around it, and what it last sent."""
+
+    def __init__(self, session):
+        self.session = session
+        self.lock = threading.Lock()
+        self.seq = 1
+        self.streams = 0
+        self.closed_at: float | None = None
+
+    def payload(self, tab_id: str) -> dict:
+        return {"tab": tab_id, "seq": self.seq, "screen": self.session.screen()}
+
+
+class DashboardServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False  # never share a port another program listens on
+
+    def __init__(self, state_dir: Path, port: int, session_factory: Callable[[], object]):
+        super().__init__((HOST, port), Handler)
+        self.state_dir = Path(state_dir)
+        self.port = self.server_address[1]
+        self.token = secrets.token_urlsafe(32)
+        self.url = f"http://{HOST}:{self.port}/?token={self.token}"
+        self.cookie = f"supersprint-{self.port}"
+        self.hosts = {f"{HOST}:{self.port}", f"localhost:{self.port}"}
+        self.origins = {f"http://{h}" for h in self.hosts}
+        self.session_factory = session_factory
+        self.tabs: dict[str, Tab] = {}
+        self.tabs_lock = threading.Lock()
+        self.stop = threading.Event()
+        self._closed = False
+
+    def tab(self, tab_id: str | None, create: bool) -> tuple[str, Tab] | None:
+        """The tab's session; a new one when `create` and the tab is unknown. Drops the sessions
+        whose stream closed long enough ago."""
+        now = time.monotonic()
+        with self.tabs_lock:
+            for k in [k for k, t in self.tabs.items() if t.streams == 0 and t.closed_at is not None and now - t.closed_at > KEEP_SESSION]:
+                del self.tabs[k]
+            if tab_id and tab_id in self.tabs:
+                return tab_id, self.tabs[tab_id]
+            if not create:
+                return None
+        tab = Tab(self.session_factory())  # reads the run: outside the lock
+        tab.closed_at = now
+        new_id = secrets.token_urlsafe(9)
+        with self.tabs_lock:
+            self.tabs[new_id] = tab
+        return new_id, tab
+
+    def close(self) -> None:
+        """Stop serving: wake the streams, stop the loop, free the port, remove the record."""
+        if self._closed:
+            return
+        self._closed = True
+        self.stop.set()
+        self.shutdown()
+        self.server_close()
+        remove_record(self.state_dir, self.token)
+
+
+def make_server(state_dir: Path, port: int = 0, session_factory: Callable[[], object] | None = None,
+                clock: Callable[[], int] = runmodel.clock) -> DashboardServer:
+    """A dashboard server for the state folder, bound to 127.0.0.1:`port` (0: any free one), not
+    yet serving. Each browser tab gets its own session from `session_factory`."""
+    state_dir = Path(state_dir)
+    factory = session_factory or (lambda: screens.Session(state_dir, clock, None, screens.RunReader(state_dir)))
+    return DashboardServer(state_dir, port, factory)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: DashboardServer
+
+    def version_string(self) -> str:
+        return "supersprint"
+
+    def log_message(self, format, *args):  # noqa: A002 - quiet: the address is all a person needs
+        pass
+
+    # --- answers ----------------------------------------------------------------------------------
+
+    def _head(self, code: int, ctype: str | None, length: int | None, extra: dict | None = None) -> None:
+        self.send_response(code)
+        for k, v in {**HEADERS, **(extra or {})}.items():
+            self.send_header(k, v)
+        if ctype:
+            self.send_header("Content-Type", ctype)
+        if length is not None:
+            self.send_header("Content-Length", str(length))
+        self.end_headers()
+
+    def _send(self, code: int, body: bytes, ctype: str = "text/plain; charset=utf-8", extra: dict | None = None) -> None:
+        self._head(code, ctype, len(body), extra)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, data: dict, code: int = 200) -> None:
+        self._send(code, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+    def _refuse(self, code: int = 403, why: str = "Forbidden") -> None:
+        self._send(code, f"{why}\n".encode())
+
+    # --- checks -----------------------------------------------------------------------------------
+
+    def _host_ok(self) -> bool:
+        return self.headers.get("Host", "") in self.server.hosts
+
+    def _token_ok(self, value: str | None) -> bool:
+        return bool(value) and hmac.compare_digest(value.encode(), self.server.token.encode())
+
+    def _cookie_ok(self) -> bool:
+        jar = cookies.SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie", ""))
+        except cookies.CookieError:
+            return False
+        morsel = jar.get(self.server.cookie)
+        return self._token_ok(morsel.value if morsel else None)
+
+    def _allowed(self) -> tuple[str, dict] | None:
+        """The path and query of an allowed request; None after refusing it."""
+        if not self._host_ok():
+            self._refuse()
+            return None
+        url = urlsplit(self.path)
+        query = parse_qs(url.query)
+        if self.command == "GET" and url.path == "/" and "token" in query:
+            if self._token_ok(query["token"][0]):
+                self._send(303, b"", extra={
+                    "Location": "/",
+                    "Set-Cookie": f"{self.server.cookie}={self.server.token}; HttpOnly; SameSite=Strict; Path=/"})
+            else:
+                self._refuse()
+            return None
+        if not self._cookie_ok():
+            self._refuse()
+            return None
+        return url.path, query
+
+    # --- routes -----------------------------------------------------------------------------------
+
+    def do_GET(self):  # noqa: N802
+        got = self._allowed()
+        if got is None:
+            return
+        path, query = got
+        if path in STATIC:
+            name, ctype = STATIC[path]
+            try:
+                body = (WEB / name).read_bytes()
+            except OSError:
+                return self._refuse(404, "Not found")
+            return self._send(200, body, ctype)
+        if path == "/events":
+            return self._events((query.get("tab") or [None])[0])
+        self._refuse(404, "Not found")
+
+    def do_HEAD(self):  # noqa: N802
+        self.do_GET()
+
+    def do_POST(self):  # noqa: N802
+        got = self._allowed()
+        if got is None:
+            return
+        path, _ = got
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in self.server.origins:
+            return self._refuse()
+        if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+            return self._refuse(415, "JSON only")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if not 0 <= length <= MAX_BODY:
+            return self._refuse(413, "Too large")
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            return self._refuse(400, "Bad JSON")
+        if not isinstance(body, dict) or path not in ("/key", "/click"):
+            return self._refuse(404, "Not found")
+        found = self.server.tab(str(body.get("tab") or ""), create=False)
+        if found is None:
+            return self._refuse(404, "Unknown tab")
+        _, tab = found
+        with tab.lock:
+            before = json.dumps(tab.session.screen(), sort_keys=True)
+            if path == "/key":
+                tab.session.press(str(body.get("key", "")))
+            else:
+                tab.session.click(str(body.get("row", "")))
+            if json.dumps(tab.session.screen(), sort_keys=True) != before:
+                tab.seq += 1
+            answer = {"seq": tab.seq, "screen": tab.session.screen()}
+        self._json(answer)
+
+    def _events(self, tab_id: str | None) -> None:
+        """The screen as a server-sent events stream: first now, then on every change, refreshed
+        every second while the run is live and every few seconds otherwise."""
+        tab_id, tab = self.server.tab(tab_id, create=True)
+        with tab.lock:
+            tab.streams += 1
+            tab.closed_at = None
+            first = tab.payload(tab_id)
+        sent = first["seq"]
+        try:
+            self._head(200, "text/event-stream; charset=utf-8", None, {"Connection": "close"})
+            self._event(first)
+            while not self.server.stop.wait(LIVE_EVERY if tab.session.screen().get("live") else IDLE_EVERY):
+                with tab.lock:
+                    if tab.session.refresh():
+                        tab.seq += 1
+                    payload = tab.payload(tab_id) if tab.seq != sent else None
+                if payload:
+                    sent = payload["seq"]
+                    self._event(payload)
+                else:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            with tab.lock:
+                tab.streams -= 1
+                if tab.streams == 0:
+                    tab.closed_at = time.monotonic()
+            self.close_connection = True
+
+    def _event(self, payload: dict) -> None:
+        self.wfile.write(b"data: " + json.dumps(payload, ensure_ascii=False).encode() + b"\n\n")
+        self.wfile.flush()
+
+
+# --- the one-server record -------------------------------------------------------------------------
+
+def record_path(state_dir: Path) -> Path:
+    return Path(state_dir) / RECORD
+
+
+def read_record(state_dir: Path) -> dict | None:
+    try:
+        rec = json.loads(record_path(state_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(rec, dict) or not isinstance(rec.get("port"), int) or not isinstance(rec.get("token"), str):
+        return None
+    return rec
+
+
+def answers(port: int, timeout: float = 0.5) -> bool:
+    try:
+        with socket.create_connection((HOST, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def is_ours(rec: dict, timeout: float = 1.0) -> bool:
+    """The server on the record's port is the one the record names: it takes the record's token. A
+    port that merely answers may be another program, after the dashboard died and its pid was reused."""
+    conn = http.client.HTTPConnection(HOST, rec["port"], timeout=timeout)
+    try:
+        conn.request("HEAD", "/dashboard.css", headers={"Host": f"{HOST}:{rec['port']}",
+                                                         "Cookie": f"supersprint-{rec['port']}={rec['token']}"})
+        return conn.getresponse().status == 200
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def live_record(state_dir: Path) -> dict | None:
+    """The record of this project's running dashboard: its process is alive and the server on its
+    port takes its token. A record left by one that is gone is removed."""
+    rec = read_record(state_dir)
+    if rec is None:
+        if record_path(state_dir).exists():
+            _unlink(record_path(state_dir))
+        return None
+    if runner.pid_alive(rec.get("pid")) and is_ours(rec):
+        return rec
+    remove_record(state_dir, rec["token"])
+    return None
+
+
+def address(rec: dict) -> str:
+    return f"http://{HOST}:{rec['port']}/?token={rec['token']}"
+
+
+def write_record(server: DashboardServer, root: Path | str | None = None) -> dict:
+    """Write the record atomically, readable by its owner only."""
+    rec = {"port": server.port, "token": server.token, "pid": os.getpid(), "root": str(root or ""), "startedMs": runmodel.clock()}
+    path = record_path(server.state_dir)
+    tmp = path.with_name(RECORD + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(rec, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return rec
+
+
+def open_log(state_dir: Path):
+    """The detached server's log, for appending, readable by its owner only (also when an older
+    one was left readable by others)."""
+    path = state_dir / LOG
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "a", encoding="utf-8")
+
+
+def remove_record(state_dir: Path, token: str) -> None:
+    """Remove the record, only if it is the one with `token`: never another server's."""
+    rec = read_record(state_dir)
+    if rec is not None and hmac.compare_digest(rec["token"].encode(), token.encode()):
+        _unlink(record_path(state_dir))
+
+
+def _unlink(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+# --- starting and stopping -------------------------------------------------------------------------
+
+def bind(state_dir: Path, port: int | None, **kw) -> DashboardServer:
+    """A server on `port`, or on the usual port; when the usual one is taken, on any free one. An
+    asked-for port that is taken is an error."""
+    try:
+        return make_server(state_dir, DEFAULT_PORT if port is None else port, **kw)
+    except OSError as e:
+        if e.errno != errno.EADDRINUSE:
+            raise
+        if port is not None:
+            raise SystemExit(f"Port {port} is taken; pick another with --port, or leave it out for a free one.") from e
+        return make_server(state_dir, 0, **kw)
+
+
+def serve(state_dir: Path, root: Path | str | None = None, port: int | None = None, open_page: bool = True,
+          out=None, show_token: bool = True) -> None:
+    """Serve in the foreground until Ctrl+C or SIGTERM: print the address and open it. Without
+    `show_token` (a detached server, whose output goes to a log) the printed address leaves the
+    token out: it is only in the owner-only record, where `serve` finds it."""
+    out = out or sys.stdout
+    server = bind(state_dir, port)
+    write_record(server, root)
+
+    def on_signal(signum, frame):
+        threading.Thread(target=server.close, daemon=True).start()
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, on_signal)
+        signal.signal(signal.SIGTERM, on_signal)
+    shown = server.url if show_token else f"http://{HOST}:{server.port}/ (pid {os.getpid()})"
+    print(f"supersprint dashboard: {shown}", file=out, flush=True)
+    print("Ctrl+C stops it." if show_token else "`supersprint.py serve` prints its address, `serve --stop` ends it.",
+          file=out, flush=True)
+    if open_page:
+        open_browser(server.url)
+    try:
+        server.serve_forever(poll_interval=0.25)
+    finally:
+        server.stop.set()
+        server.server_close()
+        remove_record(server.state_dir, server.token)
+
+
+def stop(state_dir: Path, wait: float = 3.0) -> str:
+    """End this project's dashboard; what was done, in words."""
+    rec = live_record(state_dir)
+    if rec is None:
+        return "No dashboard running."
+    try:
+        kill(int(rec["pid"]), signal.SIGTERM)
+    except OSError as e:
+        return f"Could not stop the dashboard (pid {rec['pid']}): {e}"
+    end = time.monotonic() + wait
+    while time.monotonic() < end and answers(rec["port"], 0.2):
+        time.sleep(0.05)
+    remove_record(state_dir, rec["token"])
+    return f"Stopped the dashboard at http://{HOST}:{rec['port']}/ (pid {rec['pid']})."
+
+
+def wait_for_record(state_dir: Path, pid: int, timeout: float = 5.0) -> dict | None:
+    """The record a just-started background server writes, once it answers."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        rec = read_record(state_dir)
+        if rec is not None and rec.get("pid") == pid and is_ours(rec, 0.5):
+            return rec
+        time.sleep(0.1)
+    return None

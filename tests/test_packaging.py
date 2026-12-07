@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -44,6 +45,17 @@ class PackagingTest(unittest.TestCase):
             text = (skill / "SKILL.md").read_text()
             self.assertTrue(text.startswith(f"---\nname: {skill.name}\n"), skill.name)
             self.assertIn("\ndescription: ", text.split("\n---", 1)[0])
+
+    def test_the_dashboard_page_ships_and_loads_nothing_from_the_internet(self):
+        web = ROOT / "scripts" / "web"
+        names = {"index.html", "dashboard.css", "dashboard.js"}
+        self.assertEqual({p.name for p in web.iterdir() if p.is_file()} & names, names)
+        for name in names:
+            text = (web / name).read_text()
+            urls = re.findall(r"(?:https?:)?//[\w.-]+(?::\d+)?", text)
+            far = [u for u in urls if not re.match(r"(?:https?:)?//(?:127\.0\.0\.1|localhost)(?::\d+)?$", u)]
+            self.assertEqual(far, [], name)
+            self.assertNotRegex(text, r"@import|url\(", name)
 
     def test_the_scripts_need_no_python_packages(self):
         """Every script imports only the standard library and its sibling scripts."""

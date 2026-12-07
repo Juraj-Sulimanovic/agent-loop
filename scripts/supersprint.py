@@ -41,6 +41,9 @@ Commands:
     stop [RUN] [--ticket ID]        stop a run, or one ticket's chain. The runner ends those agents
                                     and the run stays resumable (`run --resume`)
     status [RUN] [--json]           where a run is (default: the latest)
+    serve [--port N] [--no-open] [--detach] [--stop]
+                                    the live dashboard in the browser, served from this machine only;
+                                    a second serve opens the one running; --stop ends it
     findings [--runs N] [--json]    review findings that recur across recent runs, to fix at the source
     ingest PATH ... [--kind K] [--title T] [--date D] [--id ID]
                                     copy a file or folder into the project knowledge, with text versions
@@ -1719,6 +1722,40 @@ def cmd_snapshot(a) -> None:
         print(json.dumps(snap, indent=2))
 
 
+def cmd_serve(a) -> None:
+    """The web dashboard for this project (dashboard.py): the one already running, or a new one in
+    the foreground (--detach: in the background). --stop ends it."""
+    import dashboard
+    p = require_project(a.config)
+    if a.stop:
+        print(dashboard.stop(p.dir))
+        return
+    rec = dashboard.live_record(p.dir)
+    if rec:
+        url = dashboard.address(rec)
+        print(f"supersprint dashboard (already running, pid {rec['pid']}): {url}")
+        if not a.no_open:
+            dashboard.open_browser(url)
+        return
+    if a.detach:
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--config", str(p.dir / "config.json"), "serve", "--no-open", "--detached"]
+        if a.port is not None:
+            cmd += ["--port", str(a.port)]
+        log = p.dir / dashboard.LOG
+        with dashboard.open_log(p.dir) as out:
+            proc = subprocess.Popen(cmd, cwd=p.root, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    start_new_session=True)
+        rec = dashboard.wait_for_record(p.dir, proc.pid)
+        if rec is None:
+            raise SystemExit(f"The dashboard did not start; see {log}")
+        url = dashboard.address(rec)
+        print(f"supersprint dashboard (pid {proc.pid}, stop it with `supersprint.py serve --stop`): {url}")
+        if not a.no_open:
+            dashboard.open_browser(url)
+        return
+    dashboard.serve(p.dir, p.root, a.port, open_page=not a.no_open, show_token=not a.detached)
+
+
 def cmd_handoffs(a) -> None:
     p = require_project(a.config)
     notes = [h for h in handoffs(p) if not a.status or h.get("status") == a.status]
@@ -1868,6 +1905,13 @@ def main(argv: list[str] | None = None) -> None:
     x = sub.add_parser("snapshot", help="the run's snapshot as JSON: phases, tickets, agents, usage, liveness")
     x.add_argument("run", nargs="?"); x.add_argument("--json", action="store_true", help="the default; accepted for symmetry with status")
     x.set_defaults(fn=cmd_snapshot)
+    x = sub.add_parser("serve", help="the live dashboard in the browser, on this machine only")
+    x.add_argument("--port", type=int, help="this port, or fail (default: the usual one, else any free one)")
+    x.add_argument("--no-open", action="store_true", help="print the address, don't open the browser")
+    x.add_argument("--detach", action="store_true", help="run in the background")
+    x.add_argument("--stop", action="store_true", help="end the dashboard of this project")
+    x.add_argument("--detached", action="store_true", help=argparse.SUPPRESS)  # the child of --detach: no token in its log
+    x.set_defaults(fn=cmd_serve)
     x = sub.add_parser("handoffs"); x.add_argument("--status"); x.set_defaults(fn=cmd_handoffs)
     x = sub.add_parser("mark"); x.add_argument("id"); x.add_argument("status", choices=["ready", "needs-human", "shipped"]); x.add_argument("--pr"); x.set_defaults(fn=cmd_mark)
     x = sub.add_parser("findings"); x.add_argument("--runs", type=int, default=10); x.add_argument("--json", action="store_true")

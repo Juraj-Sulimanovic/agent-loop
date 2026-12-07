@@ -863,6 +863,23 @@ class Builder:
         return _wording(snap)
 
 
+def runs(runs_dir: Path) -> list[str]:
+    """The run ids under `<state>/runs`, oldest first by their run.json's mtime, whatever the names
+    (the CLI's rule): the last is the newest run. A folder without a run.json is not a run."""
+    found = []
+    try:
+        with os.scandir(runs_dir) as it:
+            for e in it:
+                try:
+                    if e.is_dir():
+                        found.append((os.stat(os.path.join(e.path, "run.json")).st_mtime_ns, e.name))
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    return [name for _, name in sorted(found)]
+
+
 def build(run_dir: Path, now_ms: int | None = None, alive: Callable[[object], bool] | None = None,
           git: Callable[[list[str]], tuple[int, str]] | None = None) -> dict | None:
     """The snapshot of a run folder, built now. None when the folder has no readable run.json."""
