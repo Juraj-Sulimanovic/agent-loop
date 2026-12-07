@@ -141,7 +141,4 @@ nor loses an event that happened meanwhile.
 
 ## Further Notes
 
-- The local ticket file still lists PNL-4 to PNL-7 as Ready, but they landed in 0.11.0. Update the
-  tracker before the sprint, so the loop does not pick them up again.
-- `.git/agent-loop/config.json` still sets `base` to `origin/epic/software-factory`. Set it to
-  `origin/main` before running PNL-8.
+- On 2026-12-07 the local tracker was brought up to date (PNL-4 to PNL-7 done), and the loop's `base` was set to `origin/main`.
