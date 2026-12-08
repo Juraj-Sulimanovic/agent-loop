@@ -26,7 +26,10 @@ Issues and pull requests are welcome.
    runs the panel's tests (`panel/hooks/*.test.tsx`): the panel is part of the plugin, a hooks module
    only Claude Code loads, named in `.claude-plugin/plugin.json`. Codex and Cursor read their own
    manifests and never load it.
-4. Use conventional commit messages: `feat: …`, `fix: …`, `docs: …`, `chore: …`.
+4. Start each commit message with `feat: `, `fix: ` or `chore: ` (only those three, with no scope
+   in parentheses), then a short line in plain words. Give the pull request a short, readable
+   title with no prefix, such as "Read the run snapshots": pull requests are squash-merged, so the
+   title becomes the commit on `main`. `AGENTS.md` has the details.
 5. In the pull request, say what changed, why, and how you tested it.
 
 The loop lives in one place, `scripts/runner.py`, for every tool. `scripts/runmodel.py`, beside it,
