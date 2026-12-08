@@ -1722,6 +1722,30 @@ def cmd_snapshot(a) -> None:
         print(json.dumps(snap, indent=2))
 
 
+def cmd_detail(a) -> None:
+    """The detail of a ticket of a run, or of one of its agents, as JSON (runmodel.Detailer): what
+    the drill-down shows. The names only select among the run's tickets and files."""
+    import runmodel
+    p = require_project(a.config)
+    d = runs_dir(p)
+    runs = runmodel.runs(d)
+    if a.run not in runs:
+        raise SystemExit(f"No run {a.run}; runs: {', '.join(runs[-5:]) or 'none yet'}")
+    snap = runmodel.read(d / a.run, runmodel.clock())
+    if snap is None:
+        raise SystemExit(f"Run {a.run} cannot be read: its run.json is damaged.")
+    row = next((t for t in snap["tickets"] if t["id"] == a.ticket), None)
+    if row is None:
+        raise SystemExit(f"No ticket {a.ticket} in run {a.run}; tickets: {', '.join(t['id'] for t in snap['tickets'])}")
+    found = runmodel.detail(d / a.run, snap, a.ticket, a.agent, snap["nowMs"])
+    if found is None:
+        raise SystemExit(f"No agent {a.agent} for {row['ref']} in run {a.run}.")
+    try:
+        print(json.dumps(found, indent=2, ensure_ascii=False))
+    except UnicodeEncodeError:  # a stdout that is not UTF-8: the same JSON, escaped
+        print(json.dumps(found, indent=2))
+
+
 def cmd_serve(a) -> None:
     """The web dashboard for this project (dashboard.py): the one already running, or a new one in
     the foreground (--detach: in the background). --stop ends it."""
@@ -1905,6 +1929,10 @@ def main(argv: list[str] | None = None) -> None:
     x = sub.add_parser("snapshot", help="the run's snapshot as JSON: phases, tickets, agents, usage, liveness")
     x.add_argument("run", nargs="?"); x.add_argument("--json", action="store_true", help="the default; accepted for symmetry with status")
     x.set_defaults(fn=cmd_snapshot)
+    x = sub.add_parser("detail", help="an opened ticket or agent as JSON: plan, findings, agents, note, diff; prompt, feed, answer")
+    x.add_argument("run"); x.add_argument("ticket"); x.add_argument("agent", nargs="?")
+    x.add_argument("--json", action="store_true", help="the default; accepted for symmetry with status")
+    x.set_defaults(fn=cmd_detail)
     x = sub.add_parser("serve", help="the live dashboard in the browser, on this machine only")
     x.add_argument("--port", type=int, help="this port, or fail (default: the usual one, else any free one)")
     x.add_argument("--no-open", action="store_true", help="print the address, don't open the browser")

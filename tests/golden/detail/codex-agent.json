@@ -1,0 +1,24 @@
+{
+  "kind": "agent",
+  "id": "824",
+  "ref": "#824",
+  "label": "review-correctness",
+  "state": "running",
+  "startMs": 1793101198000,
+  "endMs": null,
+  "tool": "codex",
+  "prompt": "x",
+  "promptLines": 1,
+  "feed": [
+    {
+      "kind": "tool",
+      "text": "$ git ls-files"
+    },
+    {
+      "kind": "text",
+      "text": "{\"files\":[\"a.py\"],\"note\":null}"
+    }
+  ],
+  "answer": null,
+  "usage": null
+}

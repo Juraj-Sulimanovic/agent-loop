@@ -86,7 +86,7 @@ class Base(unittest.TestCase):
 class RunScreenTest(Base):
     def test_the_header_phases_and_overall_bar(self):
         sc = self.session().screen()
-        self.assertEqual(sc["shape"], "screen-1")
+        self.assertEqual(sc["shape"], "screen-2")
         self.assertEqual(sc["title"], f"run {RUN}")
         head = sc["header"][0]
         self.assertEqual(text_of(head), "running · 7m28s · default=claude review=codex")
@@ -241,7 +241,7 @@ class FocusTest(Base):
     def test_j_k_and_arrows_move_and_clamp(self):
         s = self.session()
         self.assertIsNone(s.screen()["focus"])
-        self.assertEqual(s.screen()["keys"], [{"key": "j/k", "label": "move"}])
+        self.assertEqual(s.screen()["keys"], [{"key": "j/k", "label": "move"}, {"key": "enter", "label": "open"}])
         self.assertEqual(s.press("j")["focus"], "t:824")
         self.assertEqual(s.press("ArrowDown")["focus"], "a:824:review-correctness")
         self.assertEqual(s.press("Tab")["focus"], "a:824:review-spec")
@@ -316,6 +316,233 @@ class ScaleTest(Base):
         took = (time.perf_counter() - started) / 20
         self.assertLess(took, 0.25, f"{took:.3f}s a refresh")
         self.assertEqual(s.screen()["focus"], s.rows[19])
+
+
+# --- drilling down: a ticket and an agent ----------------------------------------------------------
+
+TICKET = f"run/{RUN}/ticket/824"
+
+
+class DrillBase(Base):
+    def opened(self, name: str, repo: str | None = None) -> screens.Session:
+        """A session over a detail case, with the case's ticket open (and its agent, when it names one)."""
+        case = runcase.detail_case(name)
+        s = self.session(case["run"])
+        if repo:
+            cfg = self.state / "config.json"
+            cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "repo": repo}))
+        at = f"run/{RUN}/ticket/{case['ticket']}" + (f"/agent/{case['agent']}" if case["agent"] else "")
+        s.goto(at)
+        return s
+
+    @staticmethod
+    def titles(sc: dict) -> list[str]:
+        return [sec["title"] for sec in sc["sections"]]
+
+    def block(self, sc: dict, section: str) -> dict:
+        [r] = [r for r in self.rows(sc, section) if "block" in r]
+        self.assertFalse(r["focusable"])  # selecting its text must not move the focus
+        return r["block"]
+
+
+class OpenAndBackTest(DrillBase):
+    def test_enter_opens_the_focused_ticket_then_its_agent_and_esc_goes_back(self):
+        s = self.session()
+        s.press("j")
+        sc = s.press("Enter")
+        self.assertEqual(sc["title"], f"run {RUN} › #824 Show runs without reading their payload")
+        self.assertEqual(sc["location"], TICKET)
+        self.assertEqual(sc["trail"], ["", TICKET])
+        self.assertEqual([r["key"] for r in self.rows(sc, "agents") if r["focusable"]],
+                         ["a:824:plan", "a:824:implement", "a:824:review-correctness", "a:824:review-spec", "a:824:review-standards"])
+        s.press("j")
+        s.press("j")
+        s.press("j")
+        sc = s.press("Enter")  # the third agent
+        self.assertEqual(sc["title"], f"run {RUN} › #824 › review-correctness")
+        self.assertEqual(sc["location"], f"{TICKET}/agent/review-correctness")
+        self.assertEqual(sc["trail"], ["", TICKET, f"{TICKET}/agent/review-correctness"])
+
+        sc = s.press("Escape")
+        self.assertEqual(sc["location"], TICKET)
+        self.assertEqual(sc["focus"], "a:824:review-correctness")  # the agent it was opened from
+        sc = s.press("h")
+        self.assertEqual((sc["location"], sc["title"], sc["focus"]), ("", f"run {RUN}", "t:824"))
+        self.assertEqual(s.press("Escape")["location"], "")  # nothing left to go back from
+
+    def test_enter_on_a_running_agent_of_the_run_screen_opens_it_on_its_ticket(self):
+        s = self.session()
+        s.click("a:824:review-spec")
+        sc = s.press("Enter")
+        self.assertEqual((sc["location"], sc["trail"]), (f"{TICKET}/agent/review-spec", ["", TICKET, f"{TICKET}/agent/review-spec"]))
+        sc = s.press("Escape")  # the same way back as after a reload of its location
+        self.assertEqual((sc["location"], sc["focus"]), (TICKET, "a:824:review-spec"))
+        self.assertEqual(s.press("Escape")["focus"], "a:824:review-spec")
+
+    def test_the_keys_on_offer_follow_the_screen(self):
+        s = self.session()
+        keys = lambda sc: [k["key"] for k in sc["keys"]]  # noqa: E731
+        self.assertEqual(keys(s.screen()), ["j/k", "enter"])
+        s.press("j")
+        self.assertEqual(keys(s.press("Enter")), ["j/k", "enter", "esc"])
+        s.goto(f"{TICKET}/agent/review-spec")
+        self.assertEqual(keys(s.screen()), ["esc"])
+
+
+class LocationTest(DrillBase):
+    def test_a_location_opens_the_same_place_in_a_new_session(self):
+        s = self.opened("claude-agent")
+        sc = s.screen()
+        self.assertEqual(sc["location"], f"{TICKET}/agent/review-spec")
+        self.assertEqual(sc["trail"], ["", TICKET, f"{TICKET}/agent/review-spec"])
+        self.assertEqual(s.press("Escape")["location"], TICKET)  # back lands on the ticket
+        self.assertEqual(s.press("Escape")["location"], "")
+
+    def test_going_to_a_location_is_how_back_and_forward_work(self):
+        s = self.opened("claude-agent")
+        s.goto(TICKET)
+        self.assertEqual(s.screen()["focus"], "a:824:review-spec")
+        s.goto(f"{TICKET}/agent/review-spec")
+        self.assertEqual(s.screen()["location"], f"{TICKET}/agent/review-spec")
+        s.goto("")
+        self.assertEqual(s.screen()["location"], "")
+
+    def test_names_with_slashes_are_encoded(self):
+        s = self.session()
+        s.goto(f"run/{RUN}/ticket/a%2Fb")
+        sc = s.screen()
+        self.assertEqual(sc["location"], f"run/{RUN}/ticket/a%2Fb")
+        self.assertIn("not in run", text_of(sc["sections"][0]["rows"][0]["cells"]))
+
+    def test_a_location_that_means_nothing_shows_the_run(self):
+        s = self.session()
+        for at in ("nonsense", "run", f"run/{RUN}/agent/x", f"run/{RUN}/ticket/824/agent", "run/../ticket/824"):
+            s.goto(at)
+            self.assertEqual(s.screen()["location"], "", at)
+
+    def test_an_open_ticket_stays_in_its_run_when_a_newer_run_starts(self):
+        s = self.session()
+        s.goto(TICKET)
+        newer = self.state / "runs" / "20261027-120000"
+        newer.mkdir()
+        runcase.write_at(newer / "run.json", json.dumps({"id": "20261027-120000", "started": "2026-10-27T12:00:00",
+                                                         "tickets": {}}), self.clock.now + 1000)
+        self.clock.tick(5000)
+        s.refresh()
+        sc = s.screen()
+        self.assertEqual(sc["location"], TICKET)
+        self.assertIn("#824 Show runs", sc["title"])
+        self.assertEqual(sc["trail"], [f"run/{RUN}", TICKET])  # now a past run: back leads to it
+        sc = s.press("Escape")
+        self.assertEqual((sc["title"], sc["location"]), (f"run {RUN}", f"run/{RUN}"))
+        sc = s.press("Escape")
+        self.assertEqual((sc["title"], sc["location"]), ("run 20261027-120000", ""))  # and then to the newest
+
+    def test_a_past_run_s_ticket_leads_back_to_that_run_after_a_reload(self):
+        s = self.session()
+        newer = self.state / "runs" / "20261027-120000"
+        newer.mkdir()
+        runcase.write_at(newer / "run.json", json.dumps({"id": "20261027-120000", "started": "2026-10-27T12:00:00",
+                                                         "tickets": {}}), self.clock.now + 1000)
+        self.clock.tick(5000)
+        s.goto(TICKET)
+        self.assertEqual(s.screen()["trail"], [f"run/{RUN}", TICKET])
+        self.assertEqual(s.press("Escape")["location"], f"run/{RUN}")
+
+
+class TicketScreenTest(DrillBase):
+    def test_plan_agents_reviews_change_and_note(self):
+        sc = self.opened("reviewed-ticket").screen()
+        self.assertEqual(self.titles(sc), ["Plan", "Agents · 7", "Review · 1 major, 1 minor", "Change · against origin/main",
+                                           "Diff", "Handoff note"])
+        self.assertEqual(self.block(sc, "plan"), {"kind": "plan", "text": "Read only the run headers."})
+        self.assertEqual(text_of(self.rows(sc, "plan")[1]["cells"]), "2 files: runs.ts, api.ts")
+        review = [text_of(r["cells"]) for r in self.rows(sc, "review-0")]
+        self.assertEqual(review, [
+            "major (correctness · confirmed) runs.ts:12 The payload is still read for archived runs.",  # worst first
+            "minor (standards) api.ts:3 A name reads oddly.",
+            "blocker (correctness · refuted) runs.ts:40 The cache is never cleared.",  # refuted last
+            "→ fix 1: Archived runs now skip the payload too.",
+        ])
+        tones = [r["cells"][0].get("tone") for r in self.rows(sc, "review-0")]
+        self.assertEqual(tones, ["warning", "dim", "error", "accent"])  # a refuted finding keeps its colour
+        self.assertEqual({c.get("tone") for c in self.rows(sc, "review-0")[2]["cells"][1:]}, {"dim"})  # the rest dims
+        self.assertEqual(self.block(sc, "change"), {"kind": "stat", "text": runcase.STAT.rstrip()})
+        self.assertEqual(self.block(sc, "diff")["kind"], "diff")
+        self.assertIn("+  return load(false)", self.block(sc, "diff")["text"])
+        self.assertEqual(self.block(sc, "handoff"), {"kind": "handoff", "text": "## Summary\nRuns load without their payload."})
+        self.assertEqual(text_of(sc["header"][0]), "✔ #824 Show runs without reading their payload · ready · 1 fix round · high risk")
+
+    def test_where_it_lives_as_links_and_values_to_copy(self):
+        sc = self.opened("reviewed-ticket", repo="acme/app").screen()
+        links = {r["key"]: (text_of(r["cells"]), r["link"]) for r in self.rows(sc, "change") if r["link"]}
+        self.assertEqual(links, {
+            "branch": ("branch feat/824", {"href": "https://github.com/acme/app/tree/feat/824", "copy": "feat/824"}),
+            "worktree": ("worktree /w/824", {"copy": "/w/824"}),
+            "commit": ("commit abc1234", {"href": "https://github.com/acme/app/commit/abc1234", "copy": "abc1234"}),
+            "pr": ("pull request https://github.com/acme/app/pull/12", {"href": "https://github.com/acme/app/pull/12"}),
+        })
+
+    def test_without_a_repository_nothing_links_outside(self):
+        sc = self.opened("reviewed-ticket").screen()
+        links = {r["key"]: r["link"] for r in self.rows(sc, "change") if r["link"]}
+        self.assertEqual(links["branch"], {"copy": "feat/824"})
+        self.assertEqual(links["commit"], {"copy": "abc1234"})
+
+    def test_a_ticket_not_yet_reviewed_or_handed_off(self):
+        sc = self.opened("running-ticket").screen()
+        self.assertEqual(self.titles(sc), ["Plan", "Agents · 5", "Change · against origin/main", "Diff", "Handoff note"])
+        self.assertEqual(text_of(self.rows(sc, "handoff")[0]["cells"]), "Not handed off yet.")
+        self.assertEqual(self.line(sc, "a:824:review-spec"), "● review-spec · running 2s")
+        self.assertEqual(self.line(sc, "a:824:review-standards"), "✔ review-standards · 1s")
+
+    def test_the_run_s_tickets_sit_beside_it_and_link_to_each(self):
+        sc = self.opened("running-ticket").screen()
+        [aside] = sc["aside"]
+        self.assertEqual(aside["title"], "Tickets · 4")
+        self.assertEqual([(text_of(r["cells"]), r["link"]) for r in aside["rows"]][:2], [
+            ("● #824 Show runs without reading their payload", {"go": TICKET}),
+            ("✔ #825 Filter runs", {"go": f"run/{RUN}/ticket/825"}),
+        ])
+        self.assertTrue(aside["rows"][0].get("current"))
+        self.assertEqual(self.session().screen()["aside"], [])  # the run screen is the list itself
+
+
+class AgentScreenTest(DrillBase):
+    def test_a_finished_agent_has_its_usage_answer_and_prompt(self):
+        sc = self.opened("finished-agent").screen()
+        self.assertEqual(text_of(sc["header"][0]), "✔ #824 review-standards · codex gpt-5 · done in 1m01s · 32k tok · $0.12 · exit 0")
+        self.assertEqual(self.titles(sc), ["Activity", "Answer", "Prompt · 45 lines"])
+        answer = self.block(sc, "answer")
+        self.assertEqual(answer["kind"], "answer")
+        self.assertIn('"A name reads oddly."', answer["text"])
+        self.assertTrue(self.block(sc, "prompt")["text"].endswith("line 45"))
+        self.assertEqual(text_of(self.rows(sc, "activity")[0]["cells"]), "Nothing streamed yet.")
+
+    def test_a_running_agent_s_feed_updates_while_it_is_open(self):
+        s = self.opened("claude-agent")
+        sc = s.screen()
+        self.assertEqual(sc["sections"][0]["title"], "Activity · live")
+        self.assertTrue(sc["live"])
+        self.assertEqual(text_of(self.rows(sc, "activity")[0]["cells"]), "⚙ Bash git ls-files")
+        self.assertEqual(text_of(self.rows(sc, "answer")[0]["cells"]), "Not answered yet.")
+        log = self.run_dir / "824.review-spec.log"
+        edit = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "/w/824/app/api.ts"}}]}}
+        runcase.write_at(log, log.read_text().split("--- stderr")[0] + json.dumps(edit) + "\n", self.clock.now)
+        self.clock.tick()
+        self.assertTrue(s.refresh())
+        self.assertIn("⚙ Edit /w/824/app/api.ts", [text_of(r["cells"]) for r in self.rows(s.screen(), "activity")])
+
+    def test_a_failed_agent_says_why(self):
+        sc = self.opened("failed-agent").screen()
+        self.assertEqual(text_of(sc["header"][0]), "✖ #824 handoff2 · failed after 0s")
+        self.assertEqual(text_of(sc["header"][1]), "failed: claude exited 1: overloaded")
+        self.assertEqual(sc["header"][1][0]["tone"], "error")
+
+    def test_an_agent_the_ticket_never_ran(self):
+        s = self.session()
+        s.goto(f"{TICKET}/agent/nope")
+        self.assertEqual(text_of(s.screen()["sections"][0]["rows"][0]["cells"]), "#824 has no agent nope in this run.")
 
 
 if __name__ == "__main__":

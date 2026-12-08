@@ -5,7 +5,8 @@ alive, `log.txt`, and per agent call `<ticket>.<label>.prompt.md` when it starts
 `<ticket>.<label>.log` while it runs and `<ticket>.<label>.json` when it finishes. Git gives the
 size of each ticket's change so far. This module turns that into the snapshot every view shows:
 phases, pipeline steps, what each running agent is doing, usage, time left, and the wording all
-views must agree on (the counts, the liveness label).
+views must agree on (the counts, the liveness label); and, on request, into the detail of one
+opened ticket or agent (`Detailer`).
 
 The runner rewrites the snapshot in the run folder as the run moves (`runner.SnapshotWriter`);
 `read` returns that file, or builds one for a run without it. Standard library only.
@@ -267,6 +268,97 @@ def parse(tool: str | None, evs: list[dict]) -> dict:
     except Exception:  # noqa: BLE001 - a strange event must never break the snapshot
         return {}
 
+
+# --- the feed: an agent's stream as lines to read, for its detail ----------------------------------
+
+FEED_TEXT_MAX = 160
+
+
+def _said(text) -> dict | None:
+    if not isinstance(text, str) or not text.strip():
+        return None
+    line = _WS.sub(" ", text).strip()
+    return {"kind": "text", "text": f"{line[:FEED_TEXT_MAX - 1]}…" if len(line) > FEED_TEXT_MAX else line}
+
+
+def _claude_feed(evs: list[dict]) -> list[dict]:
+    out = []
+    for e in evs:
+        if e.get("type") == "result":
+            out.append({"kind": "result", "text": f"failed: {nz(e.get('subtype'), 'error')}" if e.get("is_error") else "answered"})
+        m = e.get("message")
+        if e.get("type") != "assistant" or not isinstance(m, dict) or not isinstance(m.get("content"), list):
+            continue
+        for part in m["content"]:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text":
+                line = _said(part.get("text"))
+                if line:
+                    out.append(line)
+            elif part.get("type") == "tool_use" and isinstance(part.get("name"), str):
+                out.append({"kind": "result", "text": "answering"} if part["name"] == "StructuredOutput"
+                           else {"kind": "tool", "text": call(part["name"], part.get("input"))})
+    return out
+
+
+def _codex_feed(evs: list[dict]) -> list[dict]:
+    out = []
+    for e in evs:
+        item = e.get("item")
+        if e.get("type") == "turn.failed":
+            err = e.get("error")
+            out.append({"kind": "result", "text": f"failed: {nz(err.get('message') if isinstance(err, dict) else None, 'error')}"})
+        if e.get("type") != "item.completed" or not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind == "command_execution" and isinstance(item.get("command"), str):
+            out.append({"kind": "tool", "text": call("$", {"command": item["command"]})})
+        elif kind == "file_change" and isinstance(item.get("changes"), list):
+            out.append({"kind": "tool", "text": call("Edit", {"path": _changed_paths(item)})})
+        elif kind == "mcp_tool_call" and isinstance(item.get("tool"), str):
+            out.append({"kind": "tool", "text": call(item["tool"], item.get("arguments"))})
+        elif kind == "web_search":
+            out.append({"kind": "tool", "text": call("Search", {"query": item.get("query")})})
+        elif kind == "agent_message":
+            line = _said(item.get("text"))
+            if line:
+                out.append(line)
+    return out
+
+
+def _cursor_feed(evs: list[dict]) -> list[dict]:
+    out = []
+    for e in evs:
+        if e.get("type") == "result":
+            out.append({"kind": "result", "text": "failed" if e.get("is_error") else "answered"})
+        m = e.get("message")
+        if e.get("type") == "assistant" and isinstance(m, dict) and isinstance(m.get("content"), list):
+            for part in m["content"]:
+                line = _said(part.get("text")) if isinstance(part, dict) and part.get("type") == "text" else None
+                if line:
+                    out.append(line)
+        tc = e.get("tool_call")
+        if e.get("type") == "tool_call" and e.get("subtype") == "started" and tc and isinstance(tc, (dict, list)):
+            action = _cursor_call(tc)
+            if action is not None:
+                out.append({"kind": "tool", "text": action})
+    return out
+
+
+FEEDS: dict[str, Callable[[list[dict]], list[dict]]] = {"claude": _claude_feed, "codex": _codex_feed, "cursor": _cursor_feed}
+
+
+def feed(tool: str | None, evs: list[dict]) -> list[dict]:
+    """What the agent did and said, oldest first: lines of kind tool, text or result. An unknown
+    format gives nothing, never an error."""
+    of = FEEDS.get(tool) if tool else None
+    if not of:
+        return []
+    try:
+        return of(evs)
+    except Exception:  # noqa: BLE001 - a strange event must never break the detail
+        return []
 
 # Context windows of models no finished agent of the run has reported one for. Only figures a tool
 # reported in a real run: a wrong window is worse than no bar.
@@ -585,11 +677,12 @@ class Builder:
         self.diffs: dict[str, tuple[int, str]] = {}
         self.medians: tuple[int, str, dict] | None = None
 
-    def _git(self, argv: list[str]) -> tuple[int, str]:
+    def run_git(self, argv: list[str]) -> tuple[int, str]:
         return (self.git or git_run)(argv)
 
-    # run.json and log.txt, read again only when the folder changed
-    def _parsed(self, run_dir: Path, entries: dict[str, dict]) -> tuple[dict, list[str]] | None:
+    def read_run(self, run_dir: Path, entries: dict[str, dict]) -> tuple[dict, list[str]] | None:
+        """run.json and log.txt of a run folder (its `listing`), read again only when the folder
+        changed; None when run.json was never readable."""
         sig = signature(entries)
         key = str(run_dir)
         known = self.parsed.get(key)
@@ -677,8 +770,8 @@ class Builder:
         known = self.diffs.get(worktree)
         if known and now - known[0] < DIFF_EVERY_MS:
             return known[1]
-        _, stat = self._git(["git", "-C", worktree, "diff", "HEAD", "--shortstat"])
-        code, added = self._git(["git", "-C", worktree, "ls-files", "--others", "--exclude-standard"])
+        _, stat = self.run_git(["git", "-C", worktree, "diff", "HEAD", "--shortstat"])
+        code, added = self.run_git(["git", "-C", worktree, "ls-files", "--others", "--exclude-standard"])
         value = diff_text(stat, code, added)
         self.diffs[worktree] = (now, value)
         return value
@@ -732,7 +825,7 @@ class Builder:
         now = clock() if now_ms is None else now_ms
         alive = alive or runner.pid_alive
         entries = listing(run_dir)
-        got = self._parsed(run_dir, entries)
+        got = self.read_run(run_dir, entries)
         if got is None:
             return None
         run, log = got
@@ -862,6 +955,267 @@ class Builder:
             snap["pid"] = int(runner_pid)
         return _wording(snap)
 
+
+# --- the detail: one opened ticket or agent, built on request ---------------------------------------
+#
+# A ticket: its plan, review rounds with their findings and fixes, agent calls, handoff note, the
+# change (stat and full diff, from where it branched off its base), and where it lives. An agent:
+# its prompt, its feed, its answer and what it reported. The fields are the panel's `Detail` type
+# (panel/types), plus the full diff and the pull request of a ticket. Names given from outside (a
+# ticket id, an agent label) only ever select among the snapshot's tickets and the folder's files.
+
+PROMPT_MAX_LINES = 400  # of a prompt kept in the detail
+ANSWER_MAX = 6000  # characters of an agent's answer
+FEED_MAX = 200  # feed lines kept, newest last
+DIFF_MAX = 256 * 1024  # characters of a ticket's full diff
+_FRONT = re.compile(r"\A---\n[\s\S]*?\n---\n+")
+_FAILED_CALL = re.compile(r"\S+ (\S+) (\S+) failed: (.*)")
+
+
+def _text(value) -> str:
+    """String(value ?? '')."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return value if isinstance(value, str) else json.dumps(value) if isinstance(value, (dict, list)) else str(value)
+
+
+def _finding(f, refuted: bool) -> dict:
+    f = f if isinstance(f, dict) else {}
+    return {
+        "severity": _text(nz(f.get("severity"), "minor")),
+        "file": _text(f.get("file")),
+        "line": f["line"] if is_num(f.get("line")) else None,
+        "issue": _text(f.get("issue")),
+        "lens": _text(f.get("lens")),
+        "verified": f.get("verified") is True,
+        "refuted": refuted,
+    }
+
+
+def _front_pr(note: str) -> str:
+    """The pull request a handoff note's front matter names, once shipped."""
+    m = _FRONT.match(note)
+    if not m:
+        return ""
+    found = re.search(r"^pr:[ \t]*(\S+)[ \t]*$", m.group(0), re.M)
+    return found.group(1) if found else ""
+
+
+def _cut(text: str, limit: int) -> str:
+    """At most `limit` characters, cut at a line's end, with a line that says so."""
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    head = head[:head.rfind("\n") + 1] or head
+    return f"{head}… {len(text) - len(head)} more characters: the whole diff is in the worktree\n"
+
+
+def agent_calls(tid: str, entries: dict[str, dict], running: set[str]) -> list[dict]:
+    """Each agent call of a ticket, from its prompt and result files, in the order they started."""
+    out = []
+    prefix = f"{tid}."
+    for name, entry in entries.items():
+        if not name.startswith(prefix) or not name.endswith(".prompt.md"):
+            continue
+        label = name[len(prefix):-len(".prompt.md")]
+        result = entries.get(f"{tid}.{label}.json")
+        state = "done" if result else "running" if label in running else "failed"
+        out.append({"label": label, "state": state, "startMs": entry["mtimeMs"],
+                    "endMs": result["mtimeMs"] if result else entry["mtimeMs"] if state == "failed" else None})
+    return sorted(out, key=lambda c: (c["startMs"], c["label"]))
+
+
+class Detailer:
+    """Builds the detail of what a person opened. It keeps the last one, and builds it again only when
+    one of its files changed, the ticket moved on, or (for a ticket) its diff is due: a view asks on
+    every refresh while the item shows. A one-off read makes its own."""
+
+    def __init__(self, git: Callable[[list[str]], tuple[int, str]] | None = None, builder: Builder | None = None):
+        self.builder = builder or Builder(git)
+        self.last: tuple[str, int, dict | None] | None = None  # (signature, when, detail)
+        self.changes: dict[str, tuple[int, tuple[str, str]]] = {}  # worktree -> (when, (stat, diff))
+
+    def detail(self, run_dir: Path, snap: dict, ticket: str, label: str | None = None, now_ms: int | None = None) -> dict | None:
+        """The detail of ticket `ticket` (or its agent `label`) in the run of `snap`; None when the run
+        has no such ticket or agent."""
+        run_dir = Path(run_dir)
+        now = clock() if now_ms is None else now_ms
+        row = next((t for t in snap.get("tickets") or [] if t.get("id") == ticket), None)
+        entries = listing(run_dir)
+        got = self.builder.read_run(run_dir, entries)
+        if row is None or got is None:
+            return None
+        run, log = got
+        prefix = f"{ticket}." if label is None else f"{ticket}.{label}."
+        files = sorted(f"{e['name']}:{e['size']}:{e['mtimeMs']}" for e in entries.values() if e["name"].startswith(prefix))
+        sig = "|".join([str(run_dir), ticket, label or "", row.get("stage", ""), row.get("status", ""),
+                        ",".join(a["label"] for a in row.get("running") or []), *files])
+        known = self.last
+        is_diff_due = label is None and (known is None or now - known[1] >= DIFF_EVERY_MS)
+        if known and known[0] == sig and not is_diff_due:
+            return known[2]
+        if label is None:
+            d = self._ticket(run_dir, entries, run, row, now)
+        else:
+            d = self._agent(run_dir, entries, log, row, label)
+        self.last = (sig, now, d)
+        return d
+
+    def _change(self, worktree: str, base: str, now: int) -> tuple[str, str]:
+        """The ticket's diff stat and full diff, against where it branched off its base, so a base that
+        moved on adds nothing."""
+        known = self.changes.get(worktree)
+        if known and now - known[0] < DIFF_EVERY_MS:
+            return known[1]
+        git = self.builder.run_git
+        start = base or "HEAD"
+        if base:
+            code, fork = git(["git", "-C", worktree, "merge-base", base, "HEAD"])
+            if code == 0 and fork.strip():
+                start = fork.strip()
+        code, stat = git(["git", "-C", worktree, "diff", "--stat", start])
+        dcode, diff = git(["git", "-C", worktree, "diff", start])
+        value = (stat.rstrip() if code == 0 else "", _cut(diff, DIFF_MAX) if dcode == 0 else "")
+        self.changes[worktree] = (now, value)
+        return value
+
+    def _ticket(self, run_dir: Path, entries: dict[str, dict], run: dict, row: dict, now: int) -> dict:
+        tid = row["id"]
+        plans = sorted((e for e in entries.values() if re.fullmatch(rf"{re.escape(tid)}\.plan\d*\.json", e["name"])),
+                       key=lambda e: -e["mtimeMs"])
+        data = _read_json(run_dir / plans[0]["name"]) if plans else None
+        plan = None
+        if isinstance(data, dict):
+            plan = {"summary": _text(data.get("summary")),
+                    "files": [_text(f) for f in data["files"]] if isinstance(data.get("files"), list) else []}
+
+        rounds = []
+        numbers = sorted(int(m.group(1)) for name in entries
+                         if (m := re.fullmatch(rf"{re.escape(tid)}\.round(\d+)\.json", name)))
+        for n in numbers:
+            data = _read_json(run_dir / f"{tid}.round{n}.json")
+            if not isinstance(data, dict):
+                continue
+            found = [*(_finding(f, False) for f in (data["findings"] if isinstance(data.get("findings"), list) else [])),
+                     *(_finding(f, True) for f in (data["refuted"] if isinstance(data.get("refuted"), list) else []))]
+            fix_label = f"fix{n + 1}"
+            fix = _read_json(run_dir / f"{tid}.{fix_label}.json") if f"{tid}.{fix_label}.json" in entries else None
+            r = {"round": n, "findings": found}
+            if isinstance(fix, dict):
+                r["fix"] = {"label": fix_label, "summary": _text(fix.get("summary"))}
+            rounds.append(r)
+
+        # The note in handoffs/ may be from an earlier run of the ticket: shown once this run handed off.
+        note = ""
+        if f"{tid}.handoff.json" in entries or f"{tid}.handoff2.json" in entries:
+            try:
+                note = (run_dir.parent.parent / "handoffs" / f"{tid}.md").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                note = ""
+
+        prepared = run.get("prepared") if isinstance(run.get("prepared"), list) else []
+        prep = next((p for p in prepared if isinstance(p, dict) and str(p.get("id")) == tid), {})
+        worktree = _text(prep.get("worktree"))
+        stat, diff = self._change(worktree, _text(prep.get("base")), now) if worktree else ("", "")
+        tickets = run.get("tickets") if isinstance(run.get("tickets"), dict) else {}
+        return {
+            "kind": "ticket",
+            "id": tid,
+            "ref": row["ref"],
+            "name": row["name"],
+            "plan": plan,
+            "rounds": rounds,
+            "agents": agent_calls(tid, entries, {a["label"] for a in row.get("running") or []}),
+            "handoff": _FRONT.sub("", note, count=1).strip(),
+            "diffStat": stat,
+            "branch": _text(prep.get("branch")),
+            "worktree": worktree,
+            "base": _text(prep.get("base")),
+            "commit": _text(_ticket(tickets, tid).get("commit")),
+            "diff": diff,
+            "pr": _front_pr(note),
+        }
+
+    def _agent(self, run_dir: Path, entries: dict[str, dict], log: list[str], row: dict, label: str) -> dict | None:
+        tid = row["id"]
+        prompt_entry = entries.get(f"{tid}.{label}.prompt.md")
+        if not prompt_entry:
+            return None
+        try:
+            lines = (run_dir / prompt_entry["name"]).read_text(encoding="utf-8", errors="replace").split("\n")
+        except OSError:
+            lines = [""]
+        result_entry = entries.get(f"{tid}.{label}.json")
+        result = _read_json(run_dir / result_entry["name"]) if result_entry else None
+        result = result if isinstance(result, dict) else None
+        reported = result.get("usage") if result and isinstance(result.get("usage"), dict) else None
+        running = next((a for a in row.get("running") or [] if a.get("label") == label), None)
+
+        lines_fed: list[dict] = []
+        tool = nz((reported or {}).get("tool"), (running or {}).get("tool"))
+        model = nz((reported or {}).get("model"), (running or {}).get("model"))
+        log_entry = entries.get(f"{tid}.{label}.log")
+        if log_entry:
+            path = run_dir / log_entry["name"]
+            if tool is None:
+                tool = tool_of(_read_bytes(path, 0, HEAD_BYTES))
+            offset = max(0, log_entry["size"] - LONG_TAIL_BYTES)
+            evs = events(_read_bytes(path, offset, log_entry["size"] - offset), offset > 0)
+            lines_fed = feed(tool, evs)[-FEED_MAX:]
+            if model is None:
+                model = parse(tool, evs).get("model")
+
+        answer = None
+        if result is not None:
+            rest = {k: v for k, v in result.items() if k != "usage"}
+            text = json.dumps(rest, indent=2, ensure_ascii=False)
+            answer = f"{text[:ANSWER_MAX]}\n…" if len(text) > ANSWER_MAX else text
+        reason = None
+        for line in log:
+            m = _FAILED_CALL.fullmatch(line)
+            if m and m.group(1) == row["ref"] and m.group(2) == label:
+                reason = m.group(3)
+                break
+        state = "done" if result is not None else "running" if running else "failed"
+        usage = None
+        if reported is not None:
+            usage = {}
+            if tokens_of(reported):
+                usage["tokens"] = tokens_of(reported)
+            for key in ("costUsd", "durationMs", "exitCode"):
+                if is_num(reported.get(key)):
+                    usage[key] = reported[key]
+        d = {
+            "kind": "agent",
+            "id": tid,
+            "ref": row["ref"],
+            "label": label,
+            "state": state,
+            "startMs": prompt_entry["mtimeMs"],
+            "endMs": result_entry["mtimeMs"] if result_entry else prompt_entry["mtimeMs"] if state == "failed" else None,
+        }
+        if tool:
+            d["tool"] = tool
+        if model:
+            d["model"] = model
+        d.update({
+            "prompt": "\n".join(lines[:PROMPT_MAX_LINES]),
+            "promptLines": len(lines),
+            "feed": lines_fed,
+            "answer": answer,
+            "usage": usage,
+        })
+        if reason:
+            d["reason"] = reason
+        return d
+
+
+def detail(run_dir: Path, snap: dict, ticket: str, label: str | None = None, now_ms: int | None = None,
+           git: Callable[[list[str]], tuple[int, str]] | None = None) -> dict | None:
+    """The detail of a ticket or one of its agents in the run of `snap`, built now."""
+    return Detailer(git).detail(run_dir, snap, ticket, label, now_ms)
 
 def runs(runs_dir: Path) -> list[str]:
     """The run ids under `<state>/runs`, oldest first by their run.json's mtime, whatever the names

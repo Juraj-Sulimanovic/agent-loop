@@ -1,0 +1,7 @@
+{
+  "about": "a running cursor implementer, its recorded stream read as the feed",
+  "case": "streams",
+  "ticket": "827",
+  "agent": "implement",
+  "overlay": {}
+}

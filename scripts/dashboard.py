@@ -7,13 +7,16 @@ Safety, because the page can see the code and will be able to act on runs:
 - each start makes a random token; the printed address carries it, the first load turns it into a
   same-site, HTTP-only cookie named for the port, and any request without it is refused;
 - a Host header that is not the loopback address and port is refused (against DNS rebinding);
-- changes are POST only, with a JSON body and, when the browser sends one, a loopback Origin;
+- changes are POST only, with a JSON body and, when the browser sends one, a loopback Origin
+  (the one exception: a tab's stream opens at the location in the page's address, which only
+  moves that tab's own view);
 - no CORS headers are ever sent, and the page loads nothing from the internet.
 
 One server per project: its port, token and process id are in `<state>/dashboard.json`, so a
 second `serve` finds the live one. The page (`web/`) renders any screen generically; it gets the
-screen over a server-sent events stream and sends keys and clicks as small POSTs, each answered with
-the new screen. Standard library only.
+screen over a server-sent events stream and sends keys, clicks and locations (`/go`, for the
+browser's back and forward) as small POSTs, each answered with the new screen. What is open lives in
+the page's address, so a reload or a second tab opens the stream at it. Standard library only.
 """
 
 from __future__ import annotations
@@ -220,7 +223,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._refuse(404, "Not found")
             return self._send(200, body, ctype)
         if path == "/events":
-            return self._events((query.get("tab") or [None])[0])
+            return self._events((query.get("tab") or [None])[0], (query.get("at") or [None])[0])
         self._refuse(404, "Not found")
 
     def do_HEAD(self):  # noqa: N802
@@ -246,7 +249,7 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length) or b"{}")
         except (ValueError, UnicodeDecodeError):
             return self._refuse(400, "Bad JSON")
-        if not isinstance(body, dict) or path not in ("/key", "/click"):
+        if not isinstance(body, dict) or path not in ("/key", "/click", "/go"):
             return self._refuse(404, "Not found")
         found = self.server.tab(str(body.get("tab") or ""), create=False)
         if found is None:
@@ -256,6 +259,8 @@ class Handler(BaseHTTPRequestHandler):
             before = json.dumps(tab.session.screen(), sort_keys=True)
             if path == "/key":
                 tab.session.press(str(body.get("key", "")))
+            elif path == "/go":
+                tab.session.goto(str(body.get("at", "")))
             else:
                 tab.session.click(str(body.get("row", "")))
             if json.dumps(tab.session.screen(), sort_keys=True) != before:
@@ -263,13 +268,17 @@ class Handler(BaseHTTPRequestHandler):
             answer = {"seq": tab.seq, "screen": tab.session.screen()}
         self._json(answer)
 
-    def _events(self, tab_id: str | None) -> None:
+    def _events(self, tab_id: str | None, at: str | None = None) -> None:
         """The screen as a server-sent events stream: first now, then on every change, refreshed
-        every second while the run is live and every few seconds otherwise."""
+        every second while the run is live and every few seconds otherwise. `at` is the location in
+        the page's address: the tab shows it first."""
         tab_id, tab = self.server.tab(tab_id, create=True)
         with tab.lock:
             tab.streams += 1
             tab.closed_at = None
+            if at is not None and at != tab.session.screen().get("location"):
+                tab.session.goto(at)
+                tab.seq += 1
             first = tab.payload(tab_id)
         sent = first["seq"]
         try:

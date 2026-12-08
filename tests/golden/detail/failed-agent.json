@@ -1,0 +1,15 @@
+{
+  "kind": "agent",
+  "id": "824",
+  "ref": "#824",
+  "label": "handoff2",
+  "state": "failed",
+  "startMs": 1793101200000,
+  "endMs": 1793101200000,
+  "prompt": "x",
+  "promptLines": 1,
+  "feed": [],
+  "answer": null,
+  "usage": null,
+  "reason": "claude exited 1: overloaded"
+}

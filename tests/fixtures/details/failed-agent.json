@@ -1,0 +1,7 @@
+{
+  "about": "a handoff agent that failed: no answer, and the runner's log says why",
+  "case": "finished",
+  "ticket": "824",
+  "agent": "handoff2",
+  "overlay": {}
+}

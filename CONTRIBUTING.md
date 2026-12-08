@@ -33,11 +33,17 @@ The loop lives in one place, `scripts/runner.py`, for every tool. `scripts/runmo
 is what a run folder means: the run snapshot the runner keeps in `snapshot.json` and `supersprint.py
 snapshot` prints. Its golden files are `tests/golden/snapshot/`, built from the cases in
 `tests/fixtures/runs/`; after a deliberate change to the snapshot, bump `runmodel.SHAPE` and write
-them again with `UPDATE_GOLDEN=1 python3 -m unittest tests.test_runmodel`. `scripts/supersprint.py`
+them again with `UPDATE_GOLDEN=1 python3 -m unittest tests.test_runmodel`. Its `Detailer` builds the
+detail of one opened ticket or agent (plan, review rounds, agents, handoff note, diff; prompt, feed,
+answer), which `supersprint.py detail` prints; its golden files are `tests/golden/detail/`, built
+from the cases in `tests/fixtures/details/`, and written again with `UPDATE_GOLDEN=1 python3 -m
+unittest tests.test_detail`. `scripts/supersprint.py`
 is the CLI the skills call; `scripts/stacking.py` builds the pull request stacks for the ship skill.
 
 `scripts/screens.py` is the screen model: the panel's screens as plain data (rows of cells with
-tones, bars and drop priorities), behind a `Session` that takes keys and clicks and refreshes. It
+tones, bars, drop priorities and blocks of long text), behind a `Session` that takes keys, clicks
+and locations and refreshes; what is open (a ticket, then one of its agents) is a location the page
+keeps in its address, so reload and the browser's back and forward work. It
 never reads files or runs processes itself; its tests (`tests/test_screens.py`) drive a session over
 fixture run folders with a fake clock. `scripts/dashboard.py` is `supersprint.py serve`: a
 standard-library HTTP server on 127.0.0.1 with a per-start token, which serves the hand-written page

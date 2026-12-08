@@ -1,0 +1,12 @@
+{
+  "about": "a finished reviewer: its answer without the usage, the usage it reported, and a prompt of 45 lines",
+  "case": "mid-build",
+  "ticket": "824",
+  "agent": "review-standards",
+  "overlay": {
+    "contents": {
+      "824.review-standards.json": "{\"findings\": [{\"severity\": \"minor\", \"issue\": \"A name reads oddly.\"}], \"usage\": {\"tool\": \"codex\", \"model\": \"gpt-5\", \"inputTokens\": 30000, \"outputTokens\": 2000, \"costUsd\": 0.12, \"durationMs\": 61000, \"exitCode\": 0}}",
+      "824.review-standards.prompt.md": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\nline 26\nline 27\nline 28\nline 29\nline 30\nline 31\nline 32\nline 33\nline 34\nline 35\nline 36\nline 37\nline 38\nline 39\nline 40\nline 41\nline 42\nline 43\nline 44\nline 45"
+    }
+  }
+}

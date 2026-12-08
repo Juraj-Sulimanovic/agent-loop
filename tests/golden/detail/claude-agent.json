@@ -1,0 +1,29 @@
+{
+  "kind": "agent",
+  "id": "824",
+  "ref": "#824",
+  "label": "review-spec",
+  "state": "running",
+  "startMs": 1793101198000,
+  "endMs": null,
+  "tool": "claude",
+  "model": "claude-haiku-5-5",
+  "prompt": "x",
+  "promptLines": 1,
+  "feed": [
+    {
+      "kind": "tool",
+      "text": "Bash git ls-files"
+    },
+    {
+      "kind": "result",
+      "text": "answering"
+    },
+    {
+      "kind": "result",
+      "text": "answered"
+    }
+  ],
+  "answer": null,
+  "usage": null
+}

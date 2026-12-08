@@ -186,6 +186,35 @@ class EventsTest(Base):
         self.assertEqual(res.status, 404)
 
 
+class PlaceTest(Base):
+    """What is open lives in the page's address: a new tab opens where its address says, and back and
+    forward go to a location."""
+
+    TICKET = f"run/{runcase.RUN_ID}/ticket/824"
+
+    def test_a_stream_opened_at_a_location_starts_there(self):
+        event, res = self.first_event(f"/events?at={self.TICKET}/agent/review-spec")
+        self.addCleanup(res.close)
+        self.assertEqual(event["screen"]["location"], f"{self.TICKET}/agent/review-spec")
+        self.assertEqual(event["screen"]["trail"], ["", self.TICKET, f"{self.TICKET}/agent/review-spec"])
+
+    def test_go_moves_the_tab_and_enter_and_escape_open_and_go_back(self):
+        event, res = self.first_event()
+        self.addCleanup(res.close)
+        answer = json.loads(self.request("POST", "/go", {"tab": event["tab"], "at": self.TICKET})[1])
+        self.assertEqual(answer["screen"]["location"], self.TICKET)
+        self.assertGreater(answer["seq"], event["seq"])
+        answer = json.loads(self.request("POST", "/key", {"tab": event["tab"], "key": "Escape"})[1])
+        self.assertEqual((answer["screen"]["location"], answer["screen"]["focus"]), ("", "t:824"))
+        answer = json.loads(self.request("POST", "/key", {"tab": event["tab"], "key": "Enter"})[1])
+        self.assertEqual(answer["screen"]["location"], self.TICKET)
+
+    def test_a_location_that_names_nothing_shows_the_run(self):
+        event, res = self.first_event("/events?at=../../etc")
+        self.addCleanup(res.close)
+        self.assertEqual(event["screen"]["location"], "")
+
+
 class RecordTest(Base):
     def config(self) -> str:
         return str(self.state / "config.json")

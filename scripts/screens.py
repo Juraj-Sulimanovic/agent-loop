@@ -1,20 +1,30 @@
 """The screen model: the panel's screens as plain data, for every renderer but the panel.
 
 A `Session` is one window's view of a project's state folder: the web dashboard keeps one per
-browser tab, the terminal UI one per terminal. It returns the current screen, takes key presses and
-clicks, and refreshes. It draws nothing, and it never reads files or runs processes itself: runs come
-from its reader (`RunReader`, over `runmodel`), the time from its clock, and actions will go through
-its command runner. Tests replace any of the three.
+browser tab, the terminal UI one per terminal. It returns the current screen, takes key presses,
+clicks and locations, and refreshes. Enter opens the focused ticket or agent, Esc goes back,
+and what is open is read again on every refresh while it shows. It draws nothing, and it never
+reads files or runs processes itself: runs come from its reader (`RunReader`, over `runmodel`),
+the time from its clock, and actions will go through its command runner. Tests replace any of
+the three.
 
 A screen is JSON-able data:
 
-    screen  = {shape, title, header: [line], sections: [section], focus: key | None, notice,
-               keys: [{key, label}], pending, filter, help, live}
+    screen  = {shape, title, header: [line], sections: [section], aside: [section],
+               focus: key | None, notice, keys: [{key, label}], pending, filter, help, live,
+               location, trail: [location]}
     line    = [cell]
     cell    = {text, tone?, bold?, drop?}
     section = {key, title, rows: [row]}
-    row     = {key, cells: [cell], bar?: {done, total, tone?, running?}, children: [row],
-               focusable, link, actions}
+    row     = {key, cells: [cell], bar?: {done, total, tone?, running?}, block?: {kind, text},
+               children: [row], focusable, link: {href?, go?, copy?} | None, actions, current?}
+
+`block` is long text each renderer shows its own way, by kind: plan, stat (a diff stat), diff,
+handoff (Markdown), answer (JSON) and prompt. A `link` goes to `href` (http or https only), or to
+another `go` location of the same session, and offers `copy`, a value to copy. `aside` is what sits
+beside an opened item when there is room: the run's tickets. `location` names what is shown, so a
+renderer can keep it in its address and come back to it (`Session.goto`); `trail` is the locations
+back leads through, the shown one last.
 
 Tones are a fixed set: accent, ok, warning, error, dim. `drop` says what a narrow view leaves out
 first: 1 cost, 2 tokens, 3 the context bar, 4 the model; a cell without it always shows. A cell
@@ -27,16 +37,18 @@ the panel renders these screens too. Standard library only.
 from __future__ import annotations
 
 import json
+import re
 import sys
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Callable
+from urllib.parse import quote, unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runmodel  # noqa: E402
 from runmodel import js_round, short  # noqa: E402
 
-SHAPE = "screen-1"
+SHAPE = "screen-2"
 RUNS_EVERY_MS = 3000  # how often a session looks for a newer run
 
 # What a narrow view drops, first to last.
@@ -49,6 +61,8 @@ EMPTY_TEXT = ("No supersprint run in this project yet. Start one with the sprint
 
 DOWN = {"j", "ArrowDown", "Down", "Tab", "down"}
 UP = {"k", "ArrowUp", "Up", "Shift+Tab", "BackTab", "up"}
+OPEN = {"Enter", "enter"}
+BACK = {"Escape", "escape", "h"}  # the panel's keys: esc h
 
 
 # --- the cells -----------------------------------------------------------------------------------
@@ -296,20 +310,221 @@ def focusable(rows: list[dict]) -> list[str]:
     return out
 
 
+# --- where a screen is: its location ----------------------------------------------------------------
+#
+# A location names what is open, so a renderer can keep it in its address: "" is the run screen of
+# the newest run; "run/<id>" a run; "run/<id>/ticket/<ticket>" a ticket of it, and
+# ".../agent/<label>" one of its agents. Each part is percent-encoded.
+
+def item_location(run_id: str, item: dict) -> str:
+    at = f"run/{quote(run_id, safe='')}/ticket/{quote(item['id'], safe='')}"
+    return at + (f"/agent/{quote(item['label'], safe='')}" if item["kind"] == "agent" else "")
+
+
+def parse_location(at: str, runs: list[str]) -> tuple[str | None, list[dict]] | None:
+    """(run, stack) of a location; None when it names nothing: a malformed one, or a run that is not
+    there. Names are only parsed here, never joined into a path."""
+    raw = (at or "").strip().strip("/")
+    if not raw:
+        return None, []
+    parts = [unquote(p) for p in raw.split("/")]
+    if len(parts) not in (2, 4, 6) or parts[0] != "run" or parts[1] not in runs or not all(parts):
+        return None
+    if len(parts) == 2:
+        return parts[1], []
+    if parts[2] != "ticket":
+        return None
+    stack = [{"kind": "ticket", "id": parts[3]}]
+    if len(parts) == 6:
+        if parts[4] != "agent":
+            return None
+        stack.append({"kind": "agent", "id": parts[3], "label": parts[5]})
+    return parts[1], stack
+
+
+def screen_key(stack: list[dict]) -> str:
+    """The screen shown, for the focus kept on each: 'run', 'ticket:<id>' or 'agent:<id>:<label>'."""
+    if not stack:
+        return "run"
+    item = stack[-1]
+    return f"ticket:{item['id']}" if item["kind"] == "ticket" else f"agent:{item['id']}:{item['label']}"
+
+
+# --- an opened ticket or agent ----------------------------------------------------------------------
+
+CALL_GLYPH = {"done": "✔", "running": "●", "failed": "✖"}
+CALL_TONE = {"done": "ok", "running": "accent", "failed": "error"}
+SEVERITY_TONE = {"blocker": "error", "major": "warning", "minor": "dim"}
+SEVERITIES = ("blocker", "major", "minor")
+FEED_GLYPH = {"tool": "⚙", "text": "›", "result": "✔"}
+_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def block(key: str, kind: str, text: str) -> dict:
+    """Long text a renderer shows its own way: plan, stat, diff, handoff (Markdown), answer, prompt."""
+    r = row(key, [])
+    r["block"] = {"kind": kind, "text": text}
+    return r
+
+
+def note(key: str, text: str) -> dict:
+    return row(key, [cell(text, "dim")])
+
+
+def web_url(url: str) -> str | None:
+    """An address a page may link to: http(s) only."""
+    return url if isinstance(url, str) and re.match(r"https?://[^\s]+\Z", url) else None
+
+
+def section(key: str, title: str, rows: list[dict]) -> dict:
+    return {"key": key, "title": title, "rows": rows}
+
+
+def finding_row(key: str, f: dict) -> dict:
+    tag = " · refuted" if f["refuted"] else " · confirmed" if f["verified"] else ""
+    where = f"{f['file']}:{f['line']}" if f["file"] and f["line"] is not None else f["file"]
+    dim = "dim" if f["refuted"] else None
+    cells = [cell(f["severity"], SEVERITY_TONE.get(f["severity"], "dim"))]
+    if f["lens"] or tag:
+        cells.append(cell(f" ({f['lens']}{tag})" if f["lens"] else tag, "dim"))
+    if where:
+        cells.append(cell(f" {where}", dim))
+    cells.append(cell(f" {f['issue']}", dim))
+    return row(key, cells)
+
+
+def review_section(r: dict) -> dict:
+    live = [f for f in r["findings"] if not f["refuted"]]
+    by = [(sev, sum(1 for f in live if f["severity"] == sev)) for sev in SEVERITIES]
+    by = [(sev, n) for sev, n in by if n]
+    number = f" {r['round'] + 1}" if r["round"] else ""
+    counts = ", ".join(f"{n} {sev}" for sev, n in by) if by else "no findings"
+    title = f"Review{number} · {counts}"
+    order = sorted(r["findings"], key=lambda f: (f["refuted"], SEVERITIES.index(f["severity"]) if f["severity"] in SEVERITIES else -1))
+    rows = [finding_row(f"f:{i}", f) for i, f in enumerate(order)]
+    if r.get("fix"):
+        rows.append(row("fix", [cell(f"→ {r['fix']['label'].replace('fix', 'fix ', 1)}: ", "accent"), cell(r["fix"]["summary"])]))
+    return section(f"review-{r['round']}", title, rows)
+
+
+def place_row(key: str, label: str, value: str, href: str | None = None, copy: bool = True) -> dict:
+    """Where a ticket lives: a branch, worktree, commit or pull request, as a link and a value to copy."""
+    r = row(key, [cell(f"{label} ", "dim"), cell(value)])
+    link = {}
+    if web_url(href or ""):
+        link["href"] = href
+    if copy:
+        link["copy"] = value
+    r["link"] = link
+    return r
+
+
+def ticket_screen(s: dict, t: dict, d: dict, repo: str | None) -> tuple[dict, list[str]]:
+    """A ticket: its line and strip; its plan, agents (each opens), review rounds and fixes, change,
+    where it lives, full diff and handoff note."""
+    header = [ticket_row(t, s)["cells"]]
+    if t["steps"]:
+        header.append(strip(t, s))
+    plan_rows = []
+    if d["plan"]:
+        if d["plan"]["summary"]:
+            plan_rows.append(block("plan-text", "plan", d["plan"]["summary"]))
+        files = d["plan"]["files"]
+        if files:
+            plan_rows.append(note("plan-files", f"{len(files)} file{'' if len(files) == 1 else 's'}: {', '.join(files)}"))
+    sections = [section("plan", "Plan", plan_rows or [note("plan-none", "No plan yet.")])]
+
+    agent_rows = []
+    for a in d["agents"]:
+        took = short((a["endMs"] if a["endMs"] is not None else s["nowMs"]) - a["startMs"])
+        when = f"running {took}" if a["state"] == "running" else "failed" if a["state"] == "failed" else took
+        agent_rows.append(row(agent_key(d["id"], a["label"]), [cell(f"{CALL_GLYPH[a['state']]} ", CALL_TONE[a["state"]]),
+                                                             cell(a["label"]), cell(f" · {when}", "dim")], focusable=True))
+    sections.append(section("agents", f"Agents · {len(d['agents'])}", agent_rows))
+    sections += [review_section(r) for r in d["rounds"]]
+
+    base = f"https://github.com/{repo}" if repo else None
+    change = [block("stat", "stat", d["diffStat"])] if d["diffStat"] else [note("stat-none", "No change yet.")]
+    if d["branch"]:
+        change.append(place_row("branch", "branch", d["branch"], base and f"{base}/tree/{quote(d['branch'], safe='/')}"))
+    if d["worktree"]:
+        change.append(place_row("worktree", "worktree", d["worktree"]))  # a browser will not open a folder from a page
+    if d["commit"]:
+        change.append(place_row("commit", "commit", d["commit"], base and f"{base}/commit/{quote(d['commit'], safe='')}"))
+    if web_url(d.get("pr", "")):
+        change.append(place_row("pr", "pull request", d["pr"], d["pr"], copy=False))
+    against = f" · against {d['base']}" if d["base"] else ""
+    sections.append(section("change", f"Change{against}", change))
+    sections.append(section("diff", "Diff", [block("diff-text", "diff", d["diff"])] if d.get("diff") else [note("diff-none", "No change yet.")]))
+    sections.append(section("handoff", "Handoff note",
+                            [block("handoff-text", "handoff", d["handoff"])] if d["handoff"] else [note("handoff-none", "Not handed off yet.")]))
+    sc = screen(f"run {s['runId']} › {t['ref']} {t['name']}", header, sections)
+    return sc, [r["key"] for r in agent_rows]
+
+
+def agent_screen(s: dict, d: dict) -> dict:
+    """One agent call: who, how long and what it cost; what it did (live); its answer; its prompt."""
+    took = short((d["endMs"] if d["endMs"] is not None else s["nowMs"]) - d["startMs"])
+    u = d["usage"] or {}
+    if d["state"] == "running":
+        state = f"running {took}"
+    elif d["state"] == "failed":
+        state = f"failed after {took}"
+    else:
+        state = f"done in {short(u['durationMs']) if u.get('durationMs') else took}"
+    facts = [" ".join(x for x in (d.get("tool"), d.get("model")) if x), state,
+             f"{tokens(u['tokens'])} tok" if u.get("tokens") else "",
+             cost(u["costUsd"]) if u.get("costUsd") is not None else "",
+             f"exit {u['exitCode']}" if u.get("exitCode") is not None else ""]
+    header = [[cell(f"{CALL_GLYPH[d['state']]} ", CALL_TONE[d["state"]]), cell(f"{d['ref']} {d['label']}", bold=True),
+               cell(f" · {' · '.join(f for f in facts if f)}", "dim")]]
+    if d.get("reason"):
+        header.append([cell(f"failed: {d['reason']}", "error")])
+    feed_rows = [row(f"feed:{i}", [cell(f"{FEED_GLYPH[x['kind']]} ", "ok" if x["kind"] == "result" else "accent"),
+                                   cell(x["text"], "dim" if x["kind"] == "text" else None)])
+                 for i, x in enumerate(d["feed"])]
+    if not feed_rows:
+        feed_rows = [note("feed-none", "Nothing streamed yet." if d.get("tool") else "This tool streams nothing the panel can read.")]
+    shown = len(d["prompt"].split("\n"))
+    lines = f"first {shown} of {d['promptLines']} lines" if shown < d["promptLines"] else f"{d['promptLines']} lines"
+    sections = [
+        section("activity", f"Activity{' · live' if d['state'] == 'running' else ''}", feed_rows),
+        section("answer", "Answer", [block("answer-text", "answer", d["answer"])] if d["answer"]
+                else [note("answer-none", "Not answered yet." if d["state"] == "running" else "No answer.")]),
+        section("prompt", f"Prompt · {lines}", [block("prompt-text", "prompt", d["prompt"])]),
+    ]
+    return screen(f"run {s['runId']} › {d['ref']} › {d['label']}", header, sections)
+
+
+def aside(s: dict, current: str) -> list[dict]:
+    """The run's tickets, beside an opened one when there is room: each links to its ticket."""
+    rows = []
+    for t in s["tickets"]:
+        r = row(f"side:{t['id']}", [cell(f"{icon(t)} ", tone(t)), cell(t["ref"], bold=True), cell(f" {t['name']}")])
+        r["link"] = {"go": item_location(s["runId"], {"kind": "ticket", "id": t["id"]})}
+        if t["id"] == current:
+            r["current"] = True
+        rows.append(r)
+    return [section("aside", f"Tickets · {len(rows)}", rows)]
+
+
 # --- the reader: the run model, behind one seam ----------------------------------------------------
 
 class RunReader:
     """A session's way to the project's runs: `runmodel` over `<state>/runs`, with one builder kept
-    across refreshes so a rebuild reuses what did not change. `alive` and `git` are the run model's
-    seams. A run whose run.json does not parse reads as None, so the session can say so, even when
-    the builder still remembers its last good parse."""
+    across refreshes so a rebuild reuses what did not change, and one detailer for what is open.
+    `alive` and `git` are the run model's seams. A run whose run.json does not parse reads as None,
+    so the session can say so, even when the builder still remembers its last good parse."""
 
     def __init__(self, state_dir: Path, alive: Callable[[object], bool] | None = None,
                  git: Callable[[list[str]], tuple[int, str]] | None = None):
-        self.runs_dir = Path(state_dir) / "runs"
+        self.state_dir = Path(state_dir)
+        self.runs_dir = self.state_dir / "runs"
         self.alive = alive
         self.builder = runmodel.Builder(git)
+        self.detailer = runmodel.Detailer(builder=self.builder)
         self._checked: dict[str, tuple[tuple[int, int], bool]] = {}
+        self._repo: tuple[tuple[int, int], str | None] | None = None
 
     def runs(self) -> list[str]:
         return runmodel.runs(self.runs_dir)
@@ -336,11 +551,32 @@ class RunReader:
             return None
         return runmodel.read(run_dir, now_ms, self.alive, self.builder)
 
+    def detail(self, run_id: str, snap: dict, ticket: str, label: str | None, now_ms: int) -> dict | None:
+        """The opened ticket or agent of the run (runmodel.Detailer), read again only when it changed."""
+        return self.detailer.detail(self.runs_dir / run_id, snap, ticket, label, now_ms)
+
+    def repo(self) -> str | None:
+        """The project's GitHub repository (`owner/name` in config.json), for links; None without one."""
+        path = self.state_dir / "config.json"
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        sig = (st.st_mtime_ns, st.st_size)
+        if self._repo is None or self._repo[0] != sig:
+            try:
+                value = json.loads(path.read_text(encoding="utf-8")).get("repo")
+            except (OSError, ValueError, UnicodeDecodeError, AttributeError, RecursionError):
+                value = None
+            self._repo = (sig, value if isinstance(value, str) and _REPO.fullmatch(value) else None)
+        return self._repo[1]
+
 
 # --- the session ---------------------------------------------------------------------------------
 
 class Session:
-    """One window's view: the screen shown, the focus, the run it follows."""
+    """One window's view: the run it follows, what is open (a stack: a ticket, then one of its
+    agents), and the focus on each screen."""
 
     def __init__(self, state_dir: Path, clock: Callable[[], int] = runmodel.clock,
                  run_command: Callable | None = None, reader: RunReader | None = None):
@@ -348,14 +584,42 @@ class Session:
         self.clock = clock
         self.run_command = run_command  # for the actions, which come later
         self.reader = reader or RunReader(self.state_dir)
-        self.run_id: str | None = None
+        self.run_id: str | None = None  # the newest run
         self.picked_at: int | None = None
-        self.last_good: dict | None = None  # the last snapshot of run_id that could be read
-        self.focus: str | None = None
+        self.last_good: dict[str, dict] = {}  # by run: its last snapshot that could be read
+        self.view_run: str | None = None  # a run asked for by its location, instead of the newest
+        self.stack: list[dict] = []  # what is open, the last shown
+        self.stack_run: str | None = None  # the run what is open belongs to
+        self.focus_by: dict[str, str] = {}
         self.rows: list[str] = []
         self._screen: dict = {}
         self._json = ""
         self.refresh()
+
+    @property
+    def focus(self) -> str | None:
+        return self.focus_by.get(screen_key(self.stack))
+
+    @focus.setter
+    def focus(self, key: str | None) -> None:
+        if key is None:
+            self.focus_by.pop(screen_key(self.stack), None)
+        else:
+            self.focus_by[screen_key(self.stack)] = key
+
+    def shown_run(self) -> str | None:
+        return self.stack_run if self.stack else (self.view_run or self.run_id)
+
+    def location(self) -> str:
+        return self.trail()[-1]
+
+    def trail(self) -> list[str]:
+        """The locations from the bottom of the stack to what is shown: where back leads, in order. What
+        is open in a run other than the newest leads back to that run, so a location alone says where
+        back leads, and a reload goes back the same way."""
+        run = (self.stack_run if self.stack_run != self.run_id else None) if self.stack else self.view_run
+        root = f"run/{quote(run, safe='')}" if run else ""
+        return [root, *(item_location(self.stack_run, item) for item in self.stack)]
 
     def screen(self) -> dict:
         return self._screen
@@ -366,47 +630,86 @@ class Session:
         if self.picked_at is None or now - self.picked_at >= RUNS_EVERY_MS or self.run_id is None:
             self.picked_at = now
             runs = self.reader.runs()
-            newest = runs[-1] if runs else None
-            if newest != self.run_id:
-                self.run_id, self.last_good = newest, None
+            self.run_id = runs[-1] if runs else None
+        shown = self.shown_run()
+        self.last_good = {k: v for k, v in self.last_good.items() if k in (shown, self.run_id)}
         notice = ""
-        if self.run_id is None:
+        rows: list[str] | None = None
+        if shown is None:
             base = message_screen("supersprint", EMPTY_TEXT)
         else:
-            snap = self.reader.snapshot(self.run_id, now)
+            snap = self.reader.snapshot(shown, now)
             if snap is not None:
-                self.last_good = snap
+                self.last_good[shown] = snap
+            elif shown in self.last_good:
+                snap = self.last_good[shown]
+                notice = f"Run {shown} can't be read right now; this is the last good view."
+            if snap is None:
+                base = message_screen(f"run {shown}", f"Run {shown} can't be read: its run.json is damaged.")
+            elif not self.stack:
                 base = run_screen(snap)
-            elif self.last_good is not None:
-                base = run_screen(self.last_good)
-                notice = f"Run {self.run_id} can't be read right now; this is the last good view."
             else:
-                base = message_screen(f"run {self.run_id}", f"Run {self.run_id} can't be read: its run.json is damaged.")
+                base, rows = self._opened(snap, shown, now)
         base["notice"] = notice
-        self.rows = focusable([r for sec in base["sections"] for r in sec["rows"]])
-        if self.focus not in self.rows:
-            fallback = ticket_key(self.focus.split(":")[1]) if self.focus and self.focus.startswith("a:") else None
+        base["location"], base["trail"] = self.location(), self.trail()
+        self.rows = rows if rows is not None else focusable([r for sec in base["sections"] for r in sec["rows"]])
+        focus = self.focus
+        if focus not in self.rows:
+            fallback = ticket_key(focus.split(":")[1]) if focus and focus.startswith("a:") else None
             self.focus = fallback if fallback in self.rows else None
         return self._show(base)
 
+    def _opened(self, s: dict, run_id: str, now: int) -> tuple[dict, list[str]]:
+        """The screen of what is open, with the run's tickets beside it."""
+        item = self.stack[-1]
+        t = next((x for x in s["tickets"] if x["id"] == item["id"]), None)
+        rows: list[str] = []
+        if t is None:
+            sc = message_screen(f"run {s['runId']}", f"This ticket is not in run {s['runId']}.")
+        else:
+            d = self.reader.detail(run_id, s, item["id"], item.get("label"), now)
+            if d is None:
+                missing = f"{t['ref']} has no agent {item.get('label')} in this run." if item["kind"] == "agent" else f"{t['ref']} can't be read right now."
+                sc = message_screen(f"run {s['runId']} › {t['ref']}", missing)
+            elif item["kind"] == "ticket":
+                sc, rows = ticket_screen(s, t, d, self.reader.repo())
+            else:
+                sc = agent_screen(s, d)
+        sc["aside"] = aside(s, item["id"])
+        sc["live"] = s["liveness"] in ("running", "quiet")
+        return sc, rows
+
+    def _keys(self) -> list[dict]:
+        keys = [{"key": "j/k", "label": "move"}, {"key": "enter", "label": "open"}] if self.rows else []
+        if self.stack or self.view_run:
+            keys.append({"key": "esc", "label": "back"})
+        return keys
+
     def _show(self, base: dict) -> bool:
         base["focus"] = self.focus
-        base["keys"] = [{"key": "j/k", "label": "move"}] if self.rows else []
+        base["keys"] = self._keys()
+        base.setdefault("aside", [])
         text = json.dumps(base, sort_keys=True, ensure_ascii=False)
         changed = text != self._json
         self._screen, self._json = base, text
         return changed
 
     def press(self, key: str) -> dict:
-        """A key, as the browser names it (`j`, `ArrowDown`, `Shift+Tab`); the screen after it."""
+        """A key, as the browser names it (`j`, `ArrowDown`, `Shift+Tab`, `Enter`, `Escape`); the
+        screen after it."""
         delta = 1 if key in DOWN else -1 if key in UP else 0
         if delta and self.rows:
-            at = self.rows.index(self.focus) if self.focus in self.rows else -1
+            focus = self.focus
+            at = self.rows.index(focus) if focus in self.rows else -1
             if at < 0:
                 self.focus = self.rows[0] if delta > 0 else self.rows[-1]
             else:
                 self.focus = self.rows[max(0, min(len(self.rows) - 1, at + delta))]
             self._show(self._screen)
+        elif key in OPEN:
+            self._open(self.focus)
+        elif key in BACK:
+            self._back()
         return self._screen
 
     def click(self, key: str) -> dict:
@@ -415,3 +718,49 @@ class Session:
             self.focus = key
             self._show(self._screen)
         return self._screen
+
+    def goto(self, at: str) -> dict:
+        """Show the place a location names (the address bar, the browser's back and forward); the run
+        screen when it names nothing. The row each item is opened from keeps the focus below it."""
+        got = parse_location(at, self.reader.runs())
+        run, stack = got if got is not None else (None, [])
+        if stack:
+            self.stack_run, self.view_run = run, None
+            for i, item in enumerate(stack):
+                below = screen_key(stack[:i])
+                self.focus_by[below] = ticket_key(item["id"]) if item["kind"] == "ticket" else agent_key(item["id"], item["label"])
+        else:
+            self.view_run = run
+        self.stack = stack
+        self.refresh()
+        return self._screen
+
+    def _open(self, key: str | None) -> None:
+        if not key:
+            return
+        if key.startswith("t:"):
+            items = [{"kind": "ticket", "id": key[2:]}]
+        elif (m := re.fullmatch(r"a:([^:]+):(.+)", key)):
+            items = [{"kind": "agent", "id": m.group(1), "label": m.group(2)}]
+            if not self.stack:
+                # An agent opened from the run screen sits on its ticket, as its location says: back
+                # leads through the ticket, with the agent focused there.
+                items.insert(0, {"kind": "ticket", "id": m.group(1)})
+                self.focus_by[screen_key(items[:1])] = key
+        else:
+            return
+        if not self.stack:
+            self.stack_run = self.shown_run()
+        self.stack = [*self.stack, *items]
+        self.refresh()
+
+    def _back(self) -> None:
+        if self.stack:
+            self.stack = self.stack[:-1]
+            if not self.stack:
+                self.view_run = self.stack_run if self.stack_run != self.run_id else None
+        elif self.view_run:
+            self.view_run = None
+        else:
+            return
+        self.refresh()

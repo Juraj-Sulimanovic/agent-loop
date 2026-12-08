@@ -1,0 +1,7 @@
+{
+  "about": "a running claude reviewer, its recorded stream read as the feed",
+  "case": "streams",
+  "ticket": "824",
+  "agent": "review-spec",
+  "overlay": {}
+}

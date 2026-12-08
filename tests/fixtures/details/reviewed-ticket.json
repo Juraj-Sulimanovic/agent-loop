@@ -1,0 +1,40 @@
+{
+  "about": "a ticket that was planned, built, reviewed with a confirmed, a plain and a refuted finding, fixed once and handed off: the panel's reviewed ticket",
+  "case": "mid-build",
+  "ticket": "824",
+  "agent": null,
+  "overlay": {
+    "now": "2026-10-27T11:43:00",
+    "tickets": {
+      "824": {
+        "ref": "#824",
+        "name": "Show runs without reading their payload",
+        "stage": "done",
+        "status": "ready",
+        "rounds": 1,
+        "risk": "high",
+        "commit": "abc1234"
+      }
+    },
+    "files": {
+      "824.review-spec.json": "2026-10-27T11:39:59",
+      "824.review-correctness.json": "2026-10-27T11:39:59",
+      "824.round0.json": "2026-10-27T11:39:59",
+      "824.fix1.prompt.md": "2026-10-27T11:40:00",
+      "824.fix1.json": "2026-10-27T11:41:00",
+      "824.handoff.prompt.md": "2026-10-27T11:41:10",
+      "824.handoff.json": "2026-10-27T11:42:00"
+    },
+    "contents": {
+      "824.plan.json": "{\"summary\": \"Read only the run headers.\", \"files\": [\"runs.ts\", \"api.ts\"]}",
+      "824.round0.json": "{\"findings\": [{\"severity\": \"minor\", \"file\": \"api.ts\", \"line\": 3, \"issue\": \"A name reads oddly.\", \"lens\": \"standards\"}, {\"severity\": \"major\", \"file\": \"runs.ts\", \"line\": 12, \"issue\": \"The payload is still read for archived runs.\", \"lens\": \"correctness\", \"verified\": true}], \"refuted\": [{\"severity\": \"blocker\", \"file\": \"runs.ts\", \"line\": 40, \"issue\": \"The cache is never cleared.\", \"lens\": \"correctness\"}]}",
+      "824.fix1.json": "{\"summary\": \"Archived runs now skip the payload too.\"}"
+    },
+    "handoffs": {
+      "824": "---\nid: 824\npr: https://github.com/acme/app/pull/12\n---\n\n## Summary\nRuns load without their payload.\n"
+    },
+    "logAppend": [
+      "2026-10-27T11:42:00 #824 ready"
+    ]
+  }
+}

@@ -47,11 +47,23 @@ def pinned_utc():
         time.tzset()
 
 
+FORK = "f0rk000"  # where a ticket branched off its base: what the detail diffs against
+STAT = " runs.ts | 12 ++++++++----\n api.ts  |  4 ++--\n 2 files changed, 10 insertions(+), 6 deletions(-)\n"
+DIFF = ("diff --git a/api.ts b/api.ts\n--- a/api.ts\n+++ b/api.ts\n@@ -1,3 +1,3 @@\n"
+        " export function api() {\n-  return load(true)\n+  return load(false)\n }\n")
+
+
 def fake_git(argv: list[str]) -> tuple[int, str]:
     if "--shortstat" in argv:
         return 0, SHORTSTAT
     if "ls-files" in argv:
         return 0, UNTRACKED
+    if "merge-base" in argv:
+        return 0, FORK + "\n"
+    if "--stat" in argv:
+        return 0, STAT if argv[-1] == FORK else ""
+    if "diff" in argv:
+        return 0, DIFF if argv[-1] == FORK else ""
     return 1, ""
 
 
@@ -122,18 +134,30 @@ def load_case(name: str) -> dict:
     case = fixture()
     if raw.get("base") == "empty":  # the case names every file itself
         case["files"], case["contents"] = {}, {}
+    return apply(case, raw)
+
+
+def apply(case: dict, raw: dict) -> dict:
+    """The case with `raw`'s keys applied, as load_case describes; `handoffs` merges too."""
     for key, value in raw.items():
         if key == "tickets":
             case["run"]["tickets"].update(value)
         elif key == "runChanges":
             case["run"].update(value)
-        elif key in ("files", "contents", "streams") and isinstance(value, dict):
-            case[key].update(value)
+        elif key in ("files", "contents", "streams", "handoffs") and isinstance(value, dict):
+            case.setdefault(key, {}).update(value)
         elif key == "logAppend":
             case["log"] += value
         else:
             case[key] = value
     return case
+
+
+def detail_case(name: str) -> dict:
+    """A case of tests/fixtures/details/: what is opened (`ticket`, `agent`), in `run`, the run case
+    it names with its overlay applied."""
+    raw = json.loads((FIXTURES / "details" / f"{name}.json").read_text())
+    return {**raw, "run": apply(load_case(raw["case"]), raw["overlay"])}
 
 
 def _write(path: Path, text: str, when) -> None:
@@ -168,6 +192,9 @@ def materialize(case: dict, root: Path) -> Path:
         else:
             text = case["contents"].get(name, "x")
         _write(run_dir / name, text, when)
+    for tid, note in case.get("handoffs", {}).items():  # <state>/handoffs/<id>.md
+        (state / "handoffs").mkdir(exist_ok=True)
+        (state / "handoffs" / f"{tid}.md").write_text(note)
     if case.get("heartbeatAgeMs") is not None:
         _write(run_dir / "heartbeat.json", "{}", now - case["heartbeatAgeMs"])
     for past in case.get("history", []):

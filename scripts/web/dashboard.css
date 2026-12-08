@@ -94,6 +94,45 @@ footer kbd { font: inherit; color: var(--fg); border: 1px solid var(--line); bor
 footer .key { margin-right: 16px; }
 footer .status { float: right; }
 
+/* An opened ticket or agent: long text by kind, links, and the run's tickets beside it. */
+.row.with-block { padding: 0; border-left: 0; }
+.block {
+  margin: 0; padding: 8px 10px; background: color-mix(in srgb, var(--track) 45%, transparent);
+  border: 1px solid var(--line); border-radius: 4px; overflow-x: auto; white-space: pre; tab-size: 4;
+}
+.block-plan, .block-answer { white-space: pre-wrap; overflow-wrap: anywhere; }
+.block-prompt { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40em; overflow-y: auto; }
+.block-diff .add { color: var(--ok); }
+.block-diff .del { color: var(--error); }
+.block-diff .hunk { color: var(--accent); }
+.block-diff .meta { color: var(--dim); font-weight: 700; }
+.block-markdown { white-space: normal; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; line-height: 1.55; padding: 4px 16px; }
+.block-markdown h3, .block-markdown h4, .block-markdown h5, .block-markdown h6 { margin: 14px 0 4px; font-size: 15px; }
+.block-markdown p, .block-markdown ul, .block-markdown ol, .block-markdown blockquote { margin: 6px 0; }
+.block-markdown code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; background: var(--track); padding: 0 3px; border-radius: 3px; }
+.block-markdown pre.block { white-space: pre; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.block-markdown blockquote { border-left: 3px solid var(--line); padding-left: 10px; color: var(--dim); }
+
+a { color: var(--accent); }
+a.go { color: inherit; text-decoration: none; }
+a.go:hover { text-decoration: underline; text-decoration-color: var(--line); }
+a.out { text-decoration: underline; text-decoration-color: var(--line); }
+button.copy {
+  font: inherit; font-size: 12px; color: var(--dim); background: none; cursor: pointer;
+  border: 1px solid var(--line); border-radius: 3px; padding: 0 6px; margin-left: 8px;
+}
+button.copy:hover { color: var(--fg); }
+
+#aside .row.current { background: var(--focus); border-left-color: var(--accent); }
+#aside h2 { margin-top: 0; }
+@media (min-width: 72em) {
+  #app.with-aside { max-width: 1800px; }
+  #app.with-aside #body { display: grid; grid-template-columns: minmax(24ch, 34ch) minmax(0, 1fr); gap: 24px; align-items: start; }
+  #app.with-aside #aside { position: sticky; top: 12px; max-height: calc(100vh - 80px); overflow-y: auto; }
+  #app.with-aside #aside .cells { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+}
+@media (max-width: 72em) { #aside { display: none; } }
+
 /* A narrow window leaves out cost, then tokens, then the context bar, then the model; names last.
    The widths are about 110, 100, 90 and 80 monospace columns. */
 @media (max-width: 66em) { [data-drop="1"] { display: none; } }
