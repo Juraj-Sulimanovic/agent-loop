@@ -15,11 +15,16 @@
       <div id="header"></div>
     </header>
     <div id="notice" class="notice" hidden></div>
+    <div id="help" class="help" hidden></div>
+    <div id="filterbar" class="filterbar" hidden>
+      <label for="filter">filter</label>
+      <input id="filter" type="text" autocomplete="off" spellcheck="false" maxlength="200" placeholder="ticket id or name">
+    </div>
     <div id="body">
       <aside id="aside" hidden></aside>
       <div id="sections"><p class="tone-dim">Connecting…</p></div>
     </div>
-    <footer id="keys"></footer>
+    <footer><div id="keys"></div><span id="status" class="status"></span></footer>
   </main>
 </body>
 </html>

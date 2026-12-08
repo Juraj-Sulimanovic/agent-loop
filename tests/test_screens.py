@@ -37,6 +37,21 @@ class Clock:
         self.now += ms_
 
 
+class Recorder:
+    """A command runner that records each CLI call and answers from `answers`, by the joined argv."""
+
+    def __init__(self):
+        self.calls: list[list[str]] = []
+        self.answers: dict[str, tuple[int, str, str] | Exception] = {}
+
+    def __call__(self, argv: list[str]) -> tuple[int, str, str]:
+        self.calls.append(list(argv))
+        got = self.answers.get(" ".join(argv), (0, "", ""))
+        if isinstance(got, Exception):
+            raise got
+        return got
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -59,7 +74,18 @@ class Base(unittest.TestCase):
             self.run_dir = runcase.materialize(case, self.root)
         self.clock = Clock(ms(case["now"]))
         reader = screens.RunReader(self.state, alive=lambda pid: self.alive, git=runcase.fake_git)
-        return screens.Session(self.state, self.clock, run_command=None, reader=reader)
+        self.cli = Recorder()
+        return screens.Session(self.state, self.clock, run_command=self.cli, reader=reader)
+
+    @staticmethod
+    def move_to(s: screens.Session, key: str) -> dict:
+        """Move the focus with j until it is on `key`, as a person would."""
+        for _ in range(20):
+            if s.screen()["focus"] == key:
+                break
+            s.press("j")
+        assert s.screen()["focus"] == key, key
+        return s.screen()
 
     # what the person sees
     @staticmethod
@@ -241,7 +267,6 @@ class FocusTest(Base):
     def test_j_k_and_arrows_move_and_clamp(self):
         s = self.session()
         self.assertIsNone(s.screen()["focus"])
-        self.assertEqual(s.screen()["keys"], [{"key": "j/k", "label": "move"}, {"key": "enter", "label": "open"}])
         self.assertEqual(s.press("j")["focus"], "t:824")
         self.assertEqual(s.press("ArrowDown")["focus"], "a:824:review-correctness")
         self.assertEqual(s.press("Tab")["focus"], "a:824:review-spec")
@@ -253,23 +278,19 @@ class FocusTest(Base):
         for _ in range(9):
             s.press("ArrowUp")
         self.assertEqual(s.screen()["focus"], "t:824")
-        self.assertEqual(s.press("x")["focus"], "t:824")  # a key that does nothing
+        self.assertEqual(s.press("z")["focus"], "t:824")  # a key that does nothing
 
     def test_with_nothing_focused_up_lands_on_the_last_row(self):
         self.assertEqual(self.session().press("k")["focus"], "t:827")
 
-    def test_a_click_focuses_its_row(self):
-        s = self.session()
-        self.assertEqual(s.click("a:824:review-spec")["focus"], "a:824:review-spec")
-        self.assertEqual(s.click("t:824:strip")["focus"], "a:824:review-spec")  # not focusable
-
     def test_focus_is_kept_across_refresh_and_falls_back_to_the_ticket(self):
         s = self.session()
-        s.click("t:826")
+        self.move_to(s, "t:826")
         self.clock.tick()
         s.refresh()
         self.assertEqual(s.screen()["focus"], "t:826")
-        s.click("a:824:review-spec")
+        s.press("k")
+        s.press("k")  # up to #824's last running agent
         runcase.write_at(self.run_dir / "824.review-spec.json", "{}", "2026-10-27T11:40:01")
         self.clock.tick()
         s.refresh()
@@ -372,21 +393,12 @@ class OpenAndBackTest(DrillBase):
 
     def test_enter_on_a_running_agent_of_the_run_screen_opens_it_on_its_ticket(self):
         s = self.session()
-        s.click("a:824:review-spec")
+        self.move_to(s, "a:824:review-spec")
         sc = s.press("Enter")
         self.assertEqual((sc["location"], sc["trail"]), (f"{TICKET}/agent/review-spec", ["", TICKET, f"{TICKET}/agent/review-spec"]))
         sc = s.press("Escape")  # the same way back as after a reload of its location
         self.assertEqual((sc["location"], sc["focus"]), (TICKET, "a:824:review-spec"))
         self.assertEqual(s.press("Escape")["focus"], "a:824:review-spec")
-
-    def test_the_keys_on_offer_follow_the_screen(self):
-        s = self.session()
-        keys = lambda sc: [k["key"] for k in sc["keys"]]  # noqa: E731
-        self.assertEqual(keys(s.screen()), ["j/k", "enter"])
-        s.press("j")
-        self.assertEqual(keys(s.press("Enter")), ["j/k", "enter", "esc"])
-        s.goto(f"{TICKET}/agent/review-spec")
-        self.assertEqual(keys(s.screen()), ["esc"])
 
 
 class LocationTest(DrillBase):
@@ -543,6 +555,284 @@ class AgentScreenTest(DrillBase):
         s = self.session()
         s.goto(f"{TICKET}/agent/nope")
         self.assertEqual(text_of(s.screen()["sections"][0]["rows"][0]["cells"]), "#824 has no agent nope in this run.")
+
+
+# --- acting: the action table, confirmation, help, the filter, clicks --------------------------------
+
+def finished(change=None):
+    """The finished case: #824 needs a person after its handoff failed twice."""
+    case = runcase.load_case("finished")
+    if change:
+        change(case)
+    return case
+
+
+def plan_only(case):
+    case["run"]["planOnly"] = True
+
+
+class ActBase(DrillBase):
+    def stopped(self) -> screens.Session:
+        self.alive = False
+        return self.session(runcase.load_case("stopped"))
+
+
+class ActionTest(ActBase):
+    def notice(self, sc: dict) -> tuple[str, str | None]:
+        return sc["notice"], sc["noticeTone"]
+
+    def test_stopping_the_run_asks_then_runs_the_stop_command(self):
+        s = self.session()
+        sc = s.press("x")
+        self.assertEqual(self.cli.calls, [])
+        self.assertEqual(self.notice(sc), ("press x again to stop the run", "warning"))
+        self.assertEqual(sc["pending"], "stop-run")
+        sc = s.press("x")
+        self.assertEqual(self.cli.calls, [["stop", RUN]])
+        self.assertEqual(self.notice(sc), ("Stopping the run", "ok"))
+        self.assertIsNone(sc["pending"])
+
+    def test_stopping_the_focused_ticket_or_the_open_one(self):
+        s = self.session()
+        s.press("j")  # #824, still running
+        self.assertEqual(s.press("s")["notice"], "press s again to stop #824")
+        self.assertEqual(s.press("s")["notice"], "Stopping #824")
+        s.press("Enter")
+        s.press("s")
+        s.press("s")
+        self.assertEqual(self.cli.calls, [["stop", RUN, "--ticket", "824"]] * 2)
+        s.press("j")  # an agent of the open ticket: the ticket is still the target
+        s.press("s")
+        s.press("s")
+        self.assertEqual(self.cli.calls[-1], ["stop", RUN, "--ticket", "824"])
+
+    def test_a_settled_ticket_cannot_be_stopped(self):
+        s = self.session()
+        self.move_to(s, "t:825")  # ready
+        sc = s.press("s")
+        self.assertEqual((sc["notice"], sc["pending"]), ("", None))
+        self.assertNotIn("s", [k["press"] for k in sc["keys"]])
+
+    def test_a_confirmation_holds_only_for_its_own_target(self):
+        s = self.session()
+        s.press("j")
+        s.press("s")
+        sc = s.press("j")  # the focus moved: the question was about #824
+        self.assertEqual((sc["notice"], sc["pending"]), ("", None))
+        s.press("k")
+        s.press("s")
+        s.goto(TICKET)  # the browser's back and forward move it too
+        self.assertEqual((s.screen()["notice"], s.screen()["pending"]), ("", None))
+        s.press("s")
+        sc = s.press("Escape")  # Esc takes back the question before it goes back
+        self.assertEqual((sc["location"], sc["pending"], sc["notice"]), (TICKET, None, ""))
+        self.assertEqual(self.cli.calls, [])
+
+    def test_a_confirmation_is_dropped_when_its_action_no_longer_applies(self):
+        s = self.stopped()
+        s.press("r")
+        self.alive = True
+        self.clock.tick(5000)
+        s.refresh()  # its runner answers again: there is nothing to resume
+        self.assertEqual((s.screen()["pending"], s.screen()["notice"]), (None, ""))
+        s.press("r")
+        self.assertEqual(self.cli.calls, [])
+
+    def test_a_notice_stays_across_refreshes(self):
+        s = self.session()
+        s.press("x")
+        self.clock.tick(5000)
+        s.refresh()
+        self.assertEqual(s.screen()["notice"], "press x again to stop the run")
+        s.press("x")
+        self.clock.tick(5000)
+        s.refresh()
+        self.assertEqual(s.screen()["notice"], "Stopping the run")
+        self.assertEqual(s.press("Escape")["notice"], "")
+
+    def test_esc_on_a_question_also_clears_the_last_result(self):
+        s = self.session()
+        s.press("x")
+        s.press("x")
+        s.press("x")  # asks again, over "Stopping the run"
+        self.assertEqual(s.press("Escape")["notice"], "")
+
+    def test_a_failed_command_shows_its_error(self):
+        s = self.session()
+        self.cli.answers[f"stop {RUN}"] = (1, "", f"Run {RUN} is already stopped.\n")
+        s.press("x")
+        self.assertEqual(self.notice(s.press("x")), (f"Run {RUN} is already stopped.", "error"))
+        self.cli.answers[f"stop {RUN}"] = OSError("no python here")
+        s.press("x")
+        self.assertEqual(self.notice(s.press("x")), ("no python here", "error"))
+        self.cli.answers[f"stop {RUN}"] = (2, "", "")
+        s.press("x")
+        self.assertEqual(self.notice(s.press("x")), ("the command failed", "error"))
+
+    def test_a_stopped_run_resumes_and_cannot_be_stopped(self):
+        s = self.stopped()
+        self.assertEqual(s.press("x")["notice"], "")
+        self.assertEqual(s.press("r")["notice"], f"press r again to resume {RUN}")
+        self.assertEqual(s.press("r")["notice"], f"Resuming {RUN}")
+        self.assertEqual(self.cli.calls, [["run", "--resume", RUN, "--detach"]])
+
+    def test_a_failed_handoff_retries_and_a_ticket_that_needs_you_is_marked_ready(self):
+        s = self.session(finished())
+        s.press("j")
+        self.assertEqual(s.press("t")["notice"], "press t again to retry the handoff of #824")
+        self.assertEqual(s.press("t")["notice"], "Retrying the handoff of #824")
+        self.cli.answers["mark 824 ready"] = (0, "824 -> ready\n", "")
+        self.assertEqual(s.press("m")["notice"], "press m again to mark #824 ready")
+        self.assertEqual(s.press("m")["notice"], "824 -> ready")
+        self.assertEqual(self.cli.calls, [["run", "--resume", RUN, "--detach"], ["mark", "824", "ready"]])
+
+    def test_a_planned_run_builds(self):
+        s = self.session(finished(plan_only))
+        self.assertEqual(s.press("g")["notice"], "press g again to build the planned run")
+        self.assertEqual(s.press("g")["notice"], "Building the planned run")
+        self.assertEqual(self.cli.calls, [["run", "--resume", RUN, "--build", "--detach"]])
+
+    def test_an_action_on_a_past_run_acts_on_that_run(self):
+        s = self.stopped()
+        newer = fixture()
+        newer["run"]["id"] = "20261027-120000"
+        newer["runMtime"] = "2026-10-27T12:00:00"
+        newer["files"]["run.json"] = "2026-10-27T12:00:00"
+        runcase.materialize(newer, self.tmp / "other")
+        shutil.move(str(self.tmp / "other" / ".supersprint" / "runs" / "20261027-120000"), str(self.state / "runs"))
+        self.clock.tick(screens.RUNS_EVERY_MS)
+        s.goto(f"run/{RUN}")
+        self.assertEqual(s.screen()["title"], f"run {RUN}")
+        s.press("r")
+        s.press("r")
+        self.assertEqual(self.cli.calls, [["run", "--resume", RUN, "--detach"]])
+
+
+class HelpTest(ActBase):
+    """The keys on offer and the help overlay are built from the action table."""
+
+    CASES = {  # where each action applies: a case, whether its runner is alive, the row to focus
+        "stop-run": (fixture, True, None),
+        "stop-ticket": (fixture, True, "t:824"),
+        "resume": (lambda: runcase.load_case("stopped"), False, None),
+        "build": (lambda: finished(plan_only), True, None),
+        "retry-handoff": (finished, True, "t:824"),
+        "mark-ready": (finished, True, "t:824"),
+    }
+    NAV = {"j", "k", "Enter", "Escape", "/", "?"}
+
+    def test_every_action_is_offered_with_its_key_where_it_applies_and_nothing_else_is(self):
+        self.assertEqual(set(self.CASES), {a.id for a in screens.ACTIONS})
+        keys = {a.key for a in screens.ACTIONS}
+        for a in screens.ACTIONS:
+            case, alive, focus = self.CASES[a.id]
+            self.alive = alive
+            s = self.session(case())
+            if focus:
+                self.move_to(s, focus)
+            sc = s.press("?")
+            bar = {k["press"]: k for k in sc["keys"]}
+            self.assertIn(a.key, bar, a.id)
+            self.assertIn(bar[a.key], sc["help"]["rows"], a.id)
+            self.assertLessEqual({k["press"] for k in sc["help"]["rows"]} - keys, self.NAV, a.id)
+            s.press(a.key)
+            self.assertEqual(s.screen()["pending"], a.id)
+
+    def test_question_mark_opens_and_closes_the_help_and_esc_closes_it_first(self):
+        s = self.session()
+        sc = s.press("?")
+        self.assertEqual(sc["help"]["title"], "Keys · run")
+        self.assertEqual([r["key"] for r in sc["help"]["rows"]], ["j ↓", "k ↑", "enter", "/", "x", "?"])
+        self.assertEqual(sc["help"]["rows"][-1]["label"], "hide keys")
+        self.assertIsNone(s.press("?")["help"])
+        s.press("j")
+        s.press("Enter")
+        s.press("?")
+        self.assertEqual(s.screen()["help"]["title"], "Keys · ticket")
+        sc = s.press("Escape")
+        self.assertEqual((sc["help"], sc["location"]), (None, TICKET))
+
+    def test_the_keys_on_offer_follow_the_screen(self):
+        s = self.stopped()
+        bar = lambda sc: [(k["key"], k["label"]) for k in sc["keys"]]  # noqa: E731
+        self.assertEqual(bar(s.screen()), [("j ↓", "next"), ("k ↑", "previous"), ("enter", "open ticket or agent"),
+                                           ("/", "filter tickets"), ("r", "resume"), ("?", "keys")])
+        s.press("j")
+        self.assertEqual(bar(s.press("Enter")), [("j ↓", "next"), ("k ↑", "previous"), ("enter", "open agent"),
+                                                  ("esc h", "back"), ("r", "resume"), ("?", "keys")])
+        s.goto(f"{TICKET}/agent/review-spec")
+        self.assertEqual(bar(s.screen()), [("esc h", "back"), ("r", "resume"), ("?", "keys")])
+
+
+class FilterTest(ActBase):
+    def tickets(self, sc: dict) -> dict:
+        return next(sec for sec in sc["sections"] if sec["key"] == "tickets")
+
+    def test_slash_filters_the_tickets_by_id_ref_or_name(self):
+        s = self.session()
+        self.assertTrue(s.press("/")["filtering"])
+        sc = s.set_filter("filter", done=False)
+        self.assertEqual(self.tickets(sc)["title"], "Tickets · 1 of 4 matching “filter”")
+        self.assertEqual([r["key"] for r in self.tickets(sc)["rows"]], ["t:825"])
+        self.assertIsNone(s.press("j")["focus"])  # while the field is open, j is text
+        s.set_filter("filter", done=True)
+        self.assertEqual(s.press("j")["focus"], "t:825")  # j moves over what the filter shows
+        self.assertEqual(self.tickets(s.set_filter("82", done=False))["title"], "Tickets · 4 of 4 matching “82”")
+        sc = s.set_filter(" #826 ", done=True)
+        self.assertEqual((sc["filtering"], sc["filter"]), (False, "#826"))
+        self.assertEqual(next(k["label"] for k in sc["keys"] if k["press"] == "/"), "filter: #826")
+        self.assertEqual(next(k["label"] for k in sc["keys"] if k["press"] == "Escape"), "clear filter")
+
+    def test_no_match_says_so_and_esc_undoes_one_layer_at_a_time(self):
+        s = self.session()
+        s.press("/")
+        sc = s.set_filter("zzz", done=False)
+        self.assertEqual(text_of(self.tickets(sc)["rows"][0]["cells"]), "No ticket matches “zzz”. Esc clears the filter.")
+        self.assertIsNone(sc["focus"])
+        sc = s.press("Escape")
+        self.assertEqual((sc["filtering"], sc["filter"]), (False, "zzz"))
+        sc = s.press("Escape")
+        self.assertEqual(sc["filter"], "")
+        self.assertEqual(len(self.tickets(sc)["rows"]), 4)
+
+    def test_the_filter_stays_on_the_run_screen_while_a_ticket_is_open(self):
+        s = self.session()
+        s.press("/")
+        s.set_filter("show", done=True)
+        s.press("j")
+        s.press("Enter")
+        self.assertNotIn("/", [k["press"] for k in s.screen()["keys"]])
+        self.assertFalse(s.press("/")["filtering"])  # nothing to filter here
+        sc = s.press("Escape")
+        self.assertEqual((sc["location"], sc["filter"]), ("", "show"))
+
+
+class ClickTest(ActBase):
+    def test_opening_a_row_closes_the_filter_field(self):
+        s = self.session()
+        s.press("/")
+        s.set_filter("show", done=False)
+        sc = s.click("t:824")
+        self.assertEqual((sc["location"], sc["filtering"]), (TICKET, False))
+        self.assertEqual(s.press("j")["focus"], "a:824:plan")  # its keys reach the ticket screen
+        s.press("Escape")
+        self.assertEqual((s.screen()["filter"], s.screen()["filtering"]), ("show", False))
+
+    def test_a_click_opens_its_row_as_enter_would(self):
+        pressed = self.session()
+        pressed.press("j")
+        pressed.press("Enter")
+        clicked = self.session()
+        self.assertEqual(clicked.click("t:824"), pressed.screen())
+        sc = clicked.click("a:824:review-spec")
+        self.assertEqual(sc["location"], f"{TICKET}/agent/review-spec")
+
+    def test_a_click_on_a_row_that_does_not_open_changes_nothing(self):
+        s = self.session()
+        before = s.screen()
+        self.assertEqual(s.click("t:824:strip"), before)
+        self.assertEqual(s.click("nope"), before)
+        self.assertEqual(self.cli.calls, [])
 
 
 if __name__ == "__main__":

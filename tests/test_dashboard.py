@@ -48,7 +48,9 @@ class Base(unittest.TestCase):
         self.run_dir = runcase.materialize(case, self.tmp)
         self.state = self.run_dir.parent.parent
         self.now = ms(case["now"])
-        factory = lambda: screens.Session(self.state, lambda: self.now, None,  # noqa: E731
+        self.calls: list[list[str]] = []
+        cli = lambda argv: (self.calls.append(list(argv)), (0, "", ""))[1]  # noqa: E731 - records each CLI call
+        factory = lambda: screens.Session(self.state, lambda: self.now, cli,  # noqa: E731
                                           screens.RunReader(self.state, alive=lambda pid: True, git=runcase.fake_git))
         self.server = dashboard.make_server(self.state, 0, session_factory=factory)
         self.rec = dashboard.write_record(self.server, self.tmp)
@@ -158,7 +160,7 @@ class EventsTest(Base):
         self.assertEqual(answer["screen"]["focus"], "t:824")
         self.assertGreater(answer["seq"], event["seq"])
         answer = json.loads(self.request("POST", "/click", {"tab": event["tab"], "row": "t:826"})[1])
-        self.assertEqual(answer["screen"]["focus"], "t:826")
+        self.assertEqual(answer["screen"]["location"], f"run/{runcase.RUN_ID}/ticket/826")  # a click opens
 
     def test_the_stream_pushes_the_next_screen_as_time_moves(self):
         with mock.patch.object(dashboard, "LIVE_EVERY", 0.05):
@@ -213,6 +215,41 @@ class PlaceTest(Base):
         event, res = self.first_event("/events?at=../../etc")
         self.addCleanup(res.close)
         self.assertEqual(event["screen"]["location"], "")
+
+
+class ActTest(Base):
+    """Keys that act, and the filter, reach the tab's session; its CLI calls go to the command runner."""
+
+    def post(self, tab: str, path: str, body: dict) -> dict:
+        res, data, _ = self.request("POST", path, {"tab": tab, **body})
+        self.assertEqual(res.status, 200)
+        return json.loads(data)["screen"]
+
+    def test_an_action_runs_on_its_second_press_only(self):
+        event, res = self.first_event()
+        self.addCleanup(res.close)
+        sc = self.post(event["tab"], "/key", {"key": "x"})
+        self.assertEqual((sc["notice"], self.calls), ("press x again to stop the run", []))
+        sc = self.post(event["tab"], "/key", {"key": "x"})
+        self.assertEqual(self.calls, [["stop", runcase.RUN_ID]])
+        self.assertEqual(sc["notice"], "Stopping the run")
+
+    def test_the_filter_has_its_own_post(self):
+        event, res = self.first_event()
+        self.addCleanup(res.close)
+        self.assertTrue(self.post(event["tab"], "/key", {"key": "/"})["filtering"])
+        sc = self.post(event["tab"], "/filter", {"text": "filter", "done": True})
+        self.assertEqual((sc["filter"], sc["filtering"]), ("filter", False))
+        self.assertEqual(next(x for x in sc["sections"] if x["key"] == "tickets")["title"], "Tickets · 1 of 4 matching “filter”")
+
+    def test_the_cli_runner_calls_supersprint_with_the_projects_config(self):
+        code, out, err = dashboard.cli_runner(self.state, self.tmp)(["show-config"])
+        self.assertEqual(code, 0, err)
+        got = json.loads(out)
+        self.assertEqual((got["tracker"]["type"], Path(got["dir"]).resolve()), ("file", self.state.resolve()))
+        code, out, err = dashboard.cli_runner(self.state, self.tmp)(["mark", "999", "ready"])
+        self.assertNotEqual(code, 0)
+        self.assertTrue(err.strip())
 
 
 class RecordTest(Base):

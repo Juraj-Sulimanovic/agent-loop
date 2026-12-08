@@ -2,17 +2,19 @@
 
 A `Session` is one window's view of a project's state folder: the web dashboard keeps one per
 browser tab, the terminal UI one per terminal. It returns the current screen, takes key presses,
-clicks and locations, and refreshes. Enter opens the focused ticket or agent, Esc goes back,
-and what is open is read again on every refresh while it shows. It draws nothing, and it never
-reads files or runs processes itself: runs come from its reader (`RunReader`, over `runmodel`),
-the time from its clock, and actions will go through its command runner. Tests replace any of
-the three.
+clicks, the filter's text and locations, and refreshes. Enter (or a click) opens the focused ticket
+or agent, Esc undoes one layer at a time, and what is open is read again on every refresh while it
+shows. An action's key asks first and runs on its second press; the actions, and with them the keys
+on offer and the help, come from one table (`ACTIONS`). It draws nothing, and it never reads files
+or runs processes itself: runs come from its reader (`RunReader`, over `runmodel`), the time from
+its clock, and actions go through its command runner. Tests replace any of the three.
 
 A screen is JSON-able data:
 
     screen  = {shape, title, header: [line], sections: [section], aside: [section],
-               focus: key | None, notice, keys: [{key, label}], pending, filter, help, live,
-               location, trail: [location]}
+               focus: key | None, notice, noticeTone, keys: [key], pending: action id | None,
+               filter, filtering, help: {title, rows: [key]} | None, live, location, trail: [location]}
+    key     = {key, label, press}
     line    = [cell]
     cell    = {text, tone?, bold?, drop?}
     section = {key, title, rows: [row]}
@@ -25,6 +27,11 @@ another `go` location of the same session, and offers `copy`, a value to copy. `
 beside an opened item when there is room: the run's tickets. `location` names what is shown, so a
 renderer can keep it in its address and come back to it (`Session.goto`); `trail` is the locations
 back leads through, the shown one last.
+
+A `key` is one the person can press here: how it is written, what it does, and `press`, the key a
+click on it sends, so a click and a key press reach the same place. `notice` is the question of an
+action waiting for its second press (tone warning), else the last action's result (ok, or error),
+else a note that the run can't be read right now. `filtering` says the filter field is open.
 
 Tones are a fixed set: accent, ok, warning, error, dim. `drop` says what a narrow view leaves out
 first: 1 cost, 2 tokens, 3 the context bar, 4 the model; a cell without it always shows. A cell
@@ -39,6 +46,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Callable
@@ -62,7 +70,8 @@ EMPTY_TEXT = ("No supersprint run in this project yet. Start one with the sprint
 DOWN = {"j", "ArrowDown", "Down", "Tab", "down"}
 UP = {"k", "ArrowUp", "Up", "Shift+Tab", "BackTab", "up"}
 OPEN = {"Enter", "enter"}
-BACK = {"Escape", "escape", "h"}  # the panel's keys: esc h
+ESCAPE = {"Escape", "escape"}  # one layer at a time
+BACK = {"h"}  # the panel's keys: esc h
 
 
 # --- the cells -----------------------------------------------------------------------------------
@@ -255,6 +264,15 @@ def agent_key(tid: str, label: str) -> str:
     return f"a:{tid}:{label}"
 
 
+def ticket_of(key: str | None) -> str | None:
+    """The ticket a row key belongs to: `t:<id>` or `a:<id>:<label>`; None for any other row."""
+    if key and key.startswith("t:"):
+        return key[2:]
+    if key and key.startswith("a:"):
+        return key.split(":")[1]
+    return None
+
+
 def ticket_row(t: dict, s: dict) -> dict:
     cells = [cell(f"{icon(t)} ", tone(t)), cell(t["ref"], bold=True), cell(f" {t['name']} "), cell(f"· {detail(t, s)}", "dim")]
     if t["risk"] == "high":
@@ -269,7 +287,22 @@ def ticket_row(t: dict, s: dict) -> dict:
     return row(ticket_key(t["id"]), cells, children, focusable=True)
 
 
-def run_screen(s: dict) -> dict:
+def matches(t: dict, query: str) -> bool:
+    """Whether the filter lets a ticket through: by id, ref or name, case ignored."""
+    q = query.strip().lower()
+    return not q or q in t["id"].lower() or q in t["ref"].lower() or q in t["name"].lower()
+
+
+def tickets_section(s: dict, query: str) -> dict:
+    shown = [t for t in s["tickets"] if matches(t, query)]
+    rows = [ticket_row(t, s) for t in shown]
+    if not query:
+        return {"key": "tickets", "title": f"Tickets · {len(s['tickets'])}", "rows": rows}
+    rows = rows or [row("none", [cell(f"No ticket matches “{query}”. Esc clears the filter.", "dim")])]
+    return {"key": "tickets", "title": f"Tickets · {len(shown)} of {len(s['tickets'])} matching “{query}”", "rows": rows}
+
+
+def run_screen(s: dict, query: str = "") -> dict:
     header = [cell(s["livenessLabel"], LIVENESS_TONE.get(s["liveness"])), cell(f" · {elapsed(s)}", "dim")]
     if s.get("estimateMs"):
         header.append(cell(f" · ~{short(s['estimateMs'])} left", "dim"))
@@ -284,7 +317,7 @@ def run_screen(s: dict) -> dict:
         {"key": "phases", "title": "Phases", "rows": [
             row(f"p:{p['name']}", [cell(p["name"]), cell(f" {p['done']}/{p['total']}", "dim")], bar=phase_mark(p, s))
             for p in s["phases"]]},
-        {"key": "tickets", "title": f"Tickets · {len(s['tickets'])}", "rows": [ticket_row(t, s) for t in s["tickets"]]},
+        tickets_section(s, query),
     ]
     if s["log"]:
         sections.append({"key": "log", "title": "", "rows": [row(f"l:{i}", [cell(line, "dim")]) for i, line in enumerate(s["log"])]})
@@ -293,7 +326,7 @@ def run_screen(s: dict) -> dict:
 
 def screen(title: str, header: list[list[dict]], sections: list[dict], live: bool = False) -> dict:
     return {"shape": SHAPE, "title": title, "header": header, "sections": sections, "focus": None, "notice": "",
-            "keys": [], "pending": None, "filter": "", "help": None, "live": live}
+            "noticeTone": None, "keys": [], "pending": None, "filter": "", "filtering": False, "help": None, "live": live}
 
 
 def message_screen(title: str, text: str) -> dict:
@@ -572,17 +605,115 @@ class RunReader:
         return self._repo[1]
 
 
+# --- acting: the action table ---------------------------------------------------------------------
+#
+# The panel's table (`panel/hooks/actions.ts`), ported one for one for the run and its opened items;
+# the Board and Ship come with their screens. The keys on offer and the help are built from it, so a
+# key, its label and what it runs cannot drift apart. Each action is a CLI call, through the session's
+# command runner: nothing here writes a run file.
+
+LIVE = {"running", "quiet"}
+SETTLED = {"ready", "deferred", "stopped", "planned", "needs-human"}
+RUN_SCREENS = frozenset({"run", "ticket", "agent"})
+
+
+@dataclass(frozen=True)
+class Context:
+    """What an action reads: the screen shown (run, ticket or agent), its run's snapshot, and the
+    ticket an action on a ticket is for: the open one, else the focused row's."""
+    screen: str
+    snap: dict
+    target: dict | None
+
+
+@dataclass(frozen=True)
+class Action:
+    id: str
+    key: str
+    screens: frozenset[str]  # where it is offered
+    on_ticket: bool  # it needs a target ticket
+    when: Callable[[Context], bool]
+    label: Callable[[Context], str]
+    confirm: Callable[[Context], str] | None  # None: it changes nothing, so it runs on the first press
+    argv: Callable[[Context], list[str]]
+    done: Callable[[Context, str], str]  # the notice after it ran, from its output
+
+    def applies(self, c: Context) -> bool:
+        return c.screen in self.screens and (c.target is not None or not self.on_ticket) and self.when(c)
+
+
+def _run(c: Context) -> str:
+    return c.snap["runId"]
+
+
+def _ref(c: Context) -> str:
+    return c.target["ref"] if c.target else "the ticket"
+
+
+def _handoff_failed(t: dict) -> bool:
+    return bool(re.search("handoff", t["why"], re.I) and re.search("fail", t["why"], re.I))
+
+
+ACTIONS: tuple[Action, ...] = (
+    Action("stop-run", "x", RUN_SCREENS, False,
+           when=lambda c: c.snap["liveness"] in LIVE,
+           label=lambda c: "stop the run",
+           confirm=lambda c: "press x again to stop the run",
+           argv=lambda c: ["stop", _run(c)],
+           done=lambda c, out: "Stopping the run"),
+    Action("stop-ticket", "s", RUN_SCREENS, True,
+           when=lambda c: c.snap["liveness"] in LIVE and c.target["status"] not in SETTLED,
+           label=lambda c: f"stop {_ref(c)}",
+           confirm=lambda c: f"press s again to stop {_ref(c)}",
+           argv=lambda c: ["stop", _run(c), "--ticket", c.target["id"]],
+           done=lambda c, out: f"Stopping {_ref(c)}"),
+    Action("resume", "r", RUN_SCREENS, False,
+           when=lambda c: c.snap["liveness"] == "stopped",
+           label=lambda c: "resume",
+           confirm=lambda c: f"press r again to resume {_run(c)}",
+           argv=lambda c: ["run", "--resume", _run(c), "--detach"],
+           done=lambda c, out: f"Resuming {_run(c)}"),
+    Action("build", "g", RUN_SCREENS, False,
+           when=lambda c: c.snap["planOnly"] and c.snap["liveness"] == "finished",
+           label=lambda c: "build the plans",
+           confirm=lambda c: "press g again to build the planned run",
+           argv=lambda c: ["run", "--resume", _run(c), "--build", "--detach"],
+           done=lambda c, out: "Building the planned run"),
+    Action("retry-handoff", "t", RUN_SCREENS, True,
+           when=lambda c: _handoff_failed(c.target) and c.snap["liveness"] in ("stopped", "finished"),
+           label=lambda c: f"retry handoff {_ref(c)}",
+           confirm=lambda c: f"press t again to retry the handoff of {_ref(c)}",
+           argv=lambda c: ["run", "--resume", _run(c), "--detach"],
+           done=lambda c, out: f"Retrying the handoff of {_ref(c)}"),
+    Action("mark-ready", "m", RUN_SCREENS, True,
+           when=lambda c: c.target["status"] == "needs-human",
+           label=lambda c: f"mark {_ref(c)} ready",
+           confirm=lambda c: f"press m again to mark {_ref(c)} ready",
+           argv=lambda c: ["mark", c.target["id"], "ready"],
+           done=lambda c, out: out.strip() or "Marked ready"),
+)
+
+
+Runner = Callable[[list[str]], tuple[int, str, str]]  # argv for supersprint.py -> (exit code, stdout, stderr)
+
+
+def key_entry(key: str, label: str, press: str) -> dict:
+    """A key on offer: how it is written, what it does, and the key a click on it presses."""
+    return {"key": key, "label": label, "press": press}
+
+
 # --- the session ---------------------------------------------------------------------------------
 
 class Session:
     """One window's view: the run it follows, what is open (a stack: a ticket, then one of its
-    agents), and the focus on each screen."""
+    agents), the focus on each screen, the filter, the help overlay, and an action waiting for its
+    second press."""
 
     def __init__(self, state_dir: Path, clock: Callable[[], int] = runmodel.clock,
-                 run_command: Callable | None = None, reader: RunReader | None = None):
+                 run_command: Runner | None = None, reader: RunReader | None = None):
         self.state_dir = Path(state_dir)
         self.clock = clock
-        self.run_command = run_command  # for the actions, which come later
+        self.run_command = run_command
         self.reader = reader or RunReader(self.state_dir)
         self.run_id: str | None = None  # the newest run
         self.picked_at: int | None = None
@@ -592,6 +723,13 @@ class Session:
         self.stack_run: str | None = None  # the run what is open belongs to
         self.focus_by: dict[str, str] = {}
         self.rows: list[str] = []
+        self.snap: dict | None = None  # the shown run's snapshot, which the actions read
+        self.filter = ""
+        self.filtering = False  # the filter field is open
+        self.help = False
+        self.pending: tuple[str, str | None, str] | None = None  # (action, its target ticket, the question)
+        self.said: tuple[str, str] = ("", "ok")  # the last action's result: (notice, tone)
+        self.stale = ""  # the shown run can't be read; this is its last good view
         self._screen: dict = {}
         self._json = ""
         self.refresh()
@@ -606,6 +744,10 @@ class Session:
             self.focus_by.pop(screen_key(self.stack), None)
         else:
             self.focus_by[screen_key(self.stack)] = key
+
+    def kind(self) -> str:
+        """The screen shown: run, ticket or agent."""
+        return self.stack[-1]["kind"] if self.stack else "run"
 
     def shown_run(self) -> str | None:
         return self.stack_run if self.stack else (self.view_run or self.run_id)
@@ -633,7 +775,8 @@ class Session:
             self.run_id = runs[-1] if runs else None
         shown = self.shown_run()
         self.last_good = {k: v for k, v in self.last_good.items() if k in (shown, self.run_id)}
-        notice = ""
+        self.stale = ""
+        snap = None
         rows: list[str] | None = None
         if shown is None:
             base = message_screen("supersprint", EMPTY_TEXT)
@@ -643,20 +786,22 @@ class Session:
                 self.last_good[shown] = snap
             elif shown in self.last_good:
                 snap = self.last_good[shown]
-                notice = f"Run {shown} can't be read right now; this is the last good view."
+                self.stale = f"Run {shown} can't be read right now; this is the last good view."
             if snap is None:
                 base = message_screen(f"run {shown}", f"Run {shown} can't be read: its run.json is damaged.")
             elif not self.stack:
-                base = run_screen(snap)
+                base = run_screen(snap, self.filter)
             else:
                 base, rows = self._opened(snap, shown, now)
-        base["notice"] = notice
+        self.snap = snap
         base["location"], base["trail"] = self.location(), self.trail()
         self.rows = rows if rows is not None else focusable([r for sec in base["sections"] for r in sec["rows"]])
         focus = self.focus
         if focus not in self.rows:
-            fallback = ticket_key(focus.split(":")[1]) if focus and focus.startswith("a:") else None
+            fallback = ticket_key(ticket_of(focus)) if focus and focus.startswith("a:") else None
             self.focus = fallback if fallback in self.rows else None
+        if self.pending and self._asked() is None:
+            self.pending = None  # what it asked about changed: the second press must not run something else
         return self._show(base)
 
     def _opened(self, s: dict, run_id: str, now: int) -> tuple[dict, list[str]]:
@@ -679,24 +824,107 @@ class Session:
         sc["live"] = s["liveness"] in ("running", "quiet")
         return sc, rows
 
+    # --- the actions -------------------------------------------------------------------------------
+
+    def _context(self) -> Context | None:
+        if self.snap is None:
+            return None
+        tid = self.stack[0]["id"] if self.stack else ticket_of(self.focus)
+        target = next((t for t in self.snap["tickets"] if t["id"] == tid), None) if tid else None
+        return Context(self.kind(), self.snap, target)
+
+    def offered(self) -> list[Action]:
+        """The actions that apply to what is shown and focused."""
+        c = self._context()
+        return [a for a in ACTIONS if c is not None and a.applies(c)]
+
+    def _target_id(self) -> str | None:
+        c = self._context()
+        return c.target["id"] if c and c.target else None
+
+    def _asked(self) -> Action | None:
+        """The pending action, while it still applies to the same target."""
+        if not self.pending:
+            return None
+        action = next((a for a in self.offered() if a.id == self.pending[0]), None)
+        return action if action and self.pending[1] == self._target_id() else None
+
+    def _act(self, action: Action) -> None:
+        """The first press asks; the second runs it. A failed command says why."""
+        c = self._context()
+        target = self._target_id()
+        if action.confirm and self._asked() is not action:
+            self.pending = (action.id, target, action.confirm(c))
+            self._show(self._screen)
+            return
+        self.pending = None
+        if self.run_command is None:
+            self.said = ("This view can't run commands.", "error")
+        else:
+            try:
+                code, out, err = self.run_command(action.argv(c))
+            except Exception as e:  # noqa: BLE001 - whatever went wrong is the notice
+                code, out, err = 1, "", str(e)
+            self.said = (action.done(c, out), "ok") if code == 0 else ((err or out).strip() or "the command failed", "error")
+        self.picked_at = None  # a resumed or rebuilt run may be a new one
+        self.refresh()
+
+    # --- keys on offer, and the screen -------------------------------------------------------------
+
     def _keys(self) -> list[dict]:
-        keys = [{"key": "j/k", "label": "move"}, {"key": "enter", "label": "open"}] if self.rows else []
-        if self.stack or self.view_run:
-            keys.append({"key": "esc", "label": "back"})
+        """The keys that work here, as the panel's `keysFor` lists them: the key bar and the help."""
+        kind = self.kind()
+        keys: list[dict] = []
+        if self.snap is None and not self.stack:
+            return keys  # no run yet, or one that can't be read: nothing to do here
+        if self.rows or (kind == "run" and self.filter):
+            keys += [key_entry("j ↓", "next", "j"), key_entry("k ↑", "previous", "k"),
+                     key_entry("enter", "open ticket or agent" if kind == "run" else "open agent", "Enter")]
+        if kind != "run":
+            keys.append(key_entry("esc h", "back", "Escape"))
+        if kind == "run" and self.snap is not None:
+            keys.append(key_entry("/", f"filter: {self.filter}" if self.filter else "filter tickets", "/"))
+        c = self._context()
+        keys += [key_entry(a.key, a.label(c), a.key) for a in self.offered()]
+        keys.append(key_entry("?", "hide keys" if self.help else "keys", "?"))
+        if kind == "run" and (self.filter or self.view_run):
+            keys.append(key_entry("esc", "clear filter" if self.filter else "back to the newest run", "Escape"))
         return keys
 
     def _show(self, base: dict) -> bool:
         base["focus"] = self.focus
-        base["keys"] = self._keys()
+        keys = self._keys()
+        base["keys"] = keys
+        base["help"] = {"title": f"Keys · {self.kind()}", "rows": keys} if self.help else None
+        base["pending"] = self.pending[0] if self.pending else None
+        if self.pending:
+            base["notice"], base["noticeTone"] = self.pending[2], "warning"
+        elif self.said[0]:
+            base["notice"], base["noticeTone"] = self.said
+        else:
+            base["notice"], base["noticeTone"] = self.stale, ("warning" if self.stale else None)
+        base["filter"], base["filtering"] = self.filter, self.filtering
         base.setdefault("aside", [])
         text = json.dumps(base, sort_keys=True, ensure_ascii=False)
         changed = text != self._json
         self._screen, self._json = base, text
         return changed
 
+    # --- input -------------------------------------------------------------------------------------
+
     def press(self, key: str) -> dict:
-        """A key, as the browser names it (`j`, `ArrowDown`, `Shift+Tab`, `Enter`, `Escape`); the
-        screen after it."""
+        """A key, as the browser names it (`j`, `ArrowDown`, `Shift+Tab`, `Enter`, `Escape`, `x`); the
+        screen after it. An action's key asks, then runs it; any other key drops the question."""
+        if self.filtering:  # its letters are the person's text, which comes through set_filter
+            if key in OPEN or key in ESCAPE:
+                self.filtering = False
+                self._show(self._screen)
+            return self._screen
+        action = next((a for a in self.offered() if a.key == key), None)
+        if action:
+            self._act(action)
+            return self._screen
+        asked, self.pending = self.pending, None
         delta = 1 if key in DOWN else -1 if key in UP else 0
         if delta and self.rows:
             focus = self.focus
@@ -705,18 +933,48 @@ class Session:
                 self.focus = self.rows[0] if delta > 0 else self.rows[-1]
             else:
                 self.focus = self.rows[max(0, min(len(self.rows) - 1, at + delta))]
-            self._show(self._screen)
         elif key in OPEN:
             self._open(self.focus)
+        elif key in ESCAPE:
+            if asked:
+                self.said = ("", "ok")
+            else:
+                self._escape()
         elif key in BACK:
             self._back()
+        elif key == "?":
+            self.help = not self.help
+        elif key == "/" and self.kind() == "run" and self.snap is not None:
+            self.filtering, self.help = True, False
+        self._show(self._screen)
+        return self._screen
+
+    def _escape(self) -> None:
+        """Escape, one layer at a time, as in the panel: the question (in `press`), the help, the
+        screen, the filter, then back from a past run. It also clears the last action's notice."""
+        self.said = ("", "ok")
+        if self.help:
+            self.help = False
+        elif self.stack:
+            self._back()
+        elif self.filter:
+            self.set_filter("", done=True)
+        elif self.view_run:
+            self._back()
+
+    def set_filter(self, text: str, done: bool) -> dict:
+        """The filter's text as it is typed (`done`: the field closes); it applies to the run screen."""
+        self.filter, self.filtering = text.strip(), not done and self.kind() == "run"
+        self.pending = None
+        self.refresh()
         return self._screen
 
     def click(self, key: str) -> dict:
-        """A click on a row: it takes the focus."""
+        """A click on a row: it takes the focus and opens, as Enter would."""
         if key in self.rows:
+            self.pending = None
             self.focus = key
-            self._show(self._screen)
+            self._open(key)
         return self._screen
 
     def goto(self, at: str) -> dict:
@@ -724,6 +982,9 @@ class Session:
         screen when it names nothing. The row each item is opened from keeps the focus below it."""
         got = parse_location(at, self.reader.runs())
         run, stack = got if got is not None else (None, [])
+        self.pending = None
+        if at != self.location():
+            self._moved()
         if stack:
             self.stack_run, self.view_run = run, None
             for i, item in enumerate(stack):
@@ -737,6 +998,7 @@ class Session:
 
     def _open(self, key: str | None) -> None:
         if not key:
+            self._show(self._screen)
             return
         if key.startswith("t:"):
             items = [{"kind": "ticket", "id": key[2:]}]
@@ -748,10 +1010,12 @@ class Session:
                 items.insert(0, {"kind": "ticket", "id": m.group(1)})
                 self.focus_by[screen_key(items[:1])] = key
         else:
+            self._show(self._screen)
             return
         if not self.stack:
             self.stack_run = self.shown_run()
         self.stack = [*self.stack, *items]
+        self._moved()
         self.refresh()
 
     def _back(self) -> None:
@@ -763,4 +1027,9 @@ class Session:
             self.view_run = None
         else:
             return
+        self._moved()
         self.refresh()
+
+    def _moved(self) -> None:
+        """Another screen shows: the last result, the help and the filter field belong to the one left."""
+        self.said, self.help, self.filtering = ("", "ok"), False, False

@@ -54,6 +54,22 @@ h2 { font-size: 13px; font-weight: 600; margin: 16px 0 4px; color: var(--dim); t
   border-radius: 4px;
 }
 .notice.tone-error { border-color: var(--error); color: var(--error); }
+.notice.tone-ok { border-color: var(--ok); color: var(--ok); }
+
+/* The help overlay, the filter field and the key bar: keys are buttons that press their key. */
+.help { border: 1px solid var(--line); border-radius: 4px; padding: 6px 10px; margin: 0 0 12px; }
+.help h2 { margin: 0 0 4px; color: var(--fg); }
+.help button.key { display: block; margin: 1px 0; }
+.help button.key kbd { display: inline-block; min-width: 7em; }
+.filterbar { margin: 0 0 12px; color: var(--dim); }
+.filterbar input {
+  font: inherit; color: var(--fg); background: var(--bg); width: 24em; max-width: 70vw;
+  border: 1px solid var(--accent); border-radius: 3px; padding: 2px 6px; margin-left: 6px;
+}
+button.key { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+button.key:hover { color: var(--fg); }
+button.key:disabled { cursor: default; }
+.row.focusable { cursor: pointer; }
 
 .line, .cells { white-space: pre-wrap; overflow-wrap: anywhere; }
 
@@ -86,13 +102,15 @@ h2 { font-size: 13px; font-weight: 600; margin: 16px 0 4px; color: var(--dim); t
 .bold { font-weight: 700; }
 
 footer {
+  display: flex; gap: 16px; align-items: baseline;
   position: fixed; left: 0; right: 0; bottom: 0;
   background: var(--bg); border-top: 1px solid var(--line);
   padding: 6px 20px; color: var(--dim);
 }
-footer kbd { font: inherit; color: var(--fg); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; margin-right: 4px; }
+kbd { font: inherit; color: var(--fg); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; margin-right: 4px; }
+footer #keys { flex: 1; }
 footer .key { margin-right: 16px; }
-footer .status { float: right; }
+footer .status { white-space: nowrap; }
 
 /* An opened ticket or agent: long text by kind, links, and the run's tickets beside it. */
 .row.with-block { padding: 0; border-left: 0; }

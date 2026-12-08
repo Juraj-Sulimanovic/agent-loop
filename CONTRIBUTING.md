@@ -46,7 +46,9 @@ is the CLI the skills call; `scripts/stacking.py` builds the pull request stacks
 `scripts/screens.py` is the screen model: the panel's screens as plain data (rows of cells with
 tones, bars, drop priorities and blocks of long text), behind a `Session` that takes keys, clicks
 and locations and refreshes; what is open (a ticket, then one of its agents) is a location the page
-keeps in its address, so reload and the browser's back and forward work. It
+keeps in its address, so reload and the browser's back and forward work. Its actions (stop, resume,
+build, retry a handoff, mark ready) come from one table, `ACTIONS`, which also builds the keys on
+offer and the help; they run `supersprint.py` through the session's command runner. It
 never reads files or runs processes itself; its tests (`tests/test_screens.py`) drive a session over
 fixture run folders with a fake clock. `scripts/dashboard.py` is `supersprint.py serve`: a
 standard-library HTTP server on 127.0.0.1 with a per-start token, which serves the hand-written page

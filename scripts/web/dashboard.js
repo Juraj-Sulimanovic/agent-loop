@@ -1,6 +1,8 @@
 // The supersprint dashboard page. It knows nothing of runs or tickets: it draws whatever screen the
 // server sends (title, header lines, sections of rows with cells, tones, bars, blocks, links and
-// children, and the list beside an opened item), and sends keys, clicks and locations back. Plain
+// children, the list beside an opened item, the keys on offer and the help), and sends keys, clicks,
+// the filter's text and locations back. A key on offer is a button that presses its key, so a click
+// and a key reach the same place. Plain
 // JavaScript, no build step, nothing from the internet. Text from the run is only ever set with
 // textContent, and only http(s) addresses become outside links.
 //
@@ -11,7 +13,7 @@
 
 const TONES = new Set(['accent', 'ok', 'warning', 'error', 'dim'])
 const NAMED_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab', 'Shift+Tab', 'Enter', 'Escape', 'PageUp', 'PageDown', 'Home', 'End', 'Backspace'])
-const PREVENT = new Set(['Tab', 'Shift+Tab', 'ArrowUp', 'ArrowDown', ' '])
+const PREVENT = new Set(['Tab', 'Shift+Tab', 'ArrowUp', 'ArrowDown', ' ', '/']) // '/': not the browser's find
 
 let lastSeq = 0
 let lastFocus = null
@@ -25,6 +27,8 @@ let pushNext = false // a link was followed: the screen it brings gets its own h
 let backing = false // this page called history.back() and waits for it to land
 let pending = null // a screen that came while it waited
 let lastScreen = null // the screen drawn last
+let drawnKeys = '' // the keys drawn last, so the bar is rebuilt only when they change
+let downRow = null // the row a press started on: a click opens it when nothing was selected
 const drawn = new Map() // section node -> the JSON it was drawn from, to keep unchanged ones in place
 
 const $ = id => document.getElementById(id)
@@ -277,29 +281,54 @@ function render(screen) {
   }))
   const notice = $('notice')
   notice.textContent = screen.notice || ''
+  notice.className = TONES.has(screen.noticeTone) ? `notice tone-${screen.noticeTone}` : 'notice'
   notice.hidden = !screen.notice
+  const help = $('help')
+  const helpRows = screen.help && Array.isArray(screen.help.rows) ? screen.help.rows : null
+  help.replaceChildren(...(helpRows ? [el('h2', '', screen.help.title || ''), ...helpRows.map(keyButton)] : []))
+  help.hidden = !helpRows
+  filterField(screen)
   if ($('sections').firstElementChild && !drawn.has($('sections').firstElementChild)) $('sections').replaceChildren()
   reconcile($('sections'), screen.sections || [], screen.focus ?? null)
   const aside = screen.aside || []
   reconcile($('aside'), aside, null)
   $('aside').hidden = !aside.length
   $('app').classList.toggle('with-aside', aside.length > 0)
-  const keys = $('keys')
-  const parts = (screen.keys || []).map(k => {
-    const span = el('span', 'key')
-    span.appendChild(el('kbd', '', k.key))
-    span.appendChild(document.createTextNode(k.label))
-    return span
-  })
-  const status = el('span', 'status', source && source.readyState === 1 ? 'live' : '')
-  status.id = 'status'
-  keys.replaceChildren(...parts, status)
+  const keys = JSON.stringify(screen.keys || [])
+  if (keys !== drawnKeys) {
+    drawnKeys = keys
+    $('keys').replaceChildren(...(screen.keys || []).map(keyButton))
+  }
   // Scroll to the focus only when it moved: a live run redraws every second, and the person may
   // have scrolled away on purpose.
   if (screen.focus !== lastFocus) {
     lastFocus = screen.focus
     const focused = document.querySelector('#sections .row.focused')
     if (focused) focused.scrollIntoView({ block: 'nearest' })
+  }
+}
+
+// A key on offer, as a button that presses it; one with nothing to press is only shown.
+function keyButton(k) {
+  const button = el('button', 'key')
+  button.type = 'button'
+  button.appendChild(el('kbd', '', k.key))
+  button.appendChild(document.createTextNode(k.label))
+  if (typeof k.press === 'string' && k.press) button.dataset.press = k.press
+  else button.disabled = true
+  return button
+}
+
+// The filter field shows while the session says it is open. Its text is the person's while they
+// type: a screen drawn meanwhile never overwrites it.
+function filterField(screen) {
+  const input = $('filter')
+  $('filterbar').hidden = !screen.filtering
+  if (screen.filtering && document.activeElement !== input) {
+    input.value = screen.filter || ''
+    input.focus()
+  } else if (!screen.filtering && document.activeElement === input) {
+    input.blur()
   }
 }
 
@@ -442,12 +471,47 @@ function keyName(e) {
   return e.key
 }
 
-// One listener for every row, on press rather than release: the rows are redrawn every second, and a
-// click that straddles a redraw would land on a row that is gone.
+// A click on a row opens it. The row is taken from the press: the rows are redrawn every second, and a
+// click that straddles a redraw would land on a row that is gone. It is sent on release, and only when
+// nothing was selected, so selecting a row's text does not open it.
 $('sections').addEventListener('mousedown', e => {
-  if (e.button !== 0 || e.target.closest('button')) return
+  downRow = null
+  if (e.button !== 0 || e.target.closest('button, a')) return
   const line = e.target.closest('.row.focusable')
-  if (line && line.dataset.key) post('/click', { row: line.dataset.key })
+  if (line && line.dataset.key) downRow = line.dataset.key
+})
+document.addEventListener('mouseup', e => {
+  const key = downRow
+  downRow = null
+  const selection = window.getSelection()
+  if (key && e.button === 0 && (!selection || selection.isCollapsed)) post('/click', { row: key })
+})
+
+// The keys on offer and in the help press their key. They never take the focus, so the next key
+// pressed still reaches the page.
+for (const id of ['keys', 'help']) {
+  $(id).addEventListener('mousedown', e => {
+    if (e.target.closest('button.key')) e.preventDefault()
+  })
+  $(id).addEventListener('click', e => {
+    const button = e.target.closest('button.key')
+    if (button && button.dataset.press) post('/key', { key: button.dataset.press })
+  })
+}
+
+// The filter field: each change goes to the session; Enter keeps the filter and closes the field, Esc
+// closes it.
+$('filter').addEventListener('input', e => {
+  send('/filter', { text: e.target.value, done: false }).then(apply)
+})
+$('filter').addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    e.preventDefault()
+    post('/filter', { text: e.target.value, done: true })
+  } else if (e.key === 'Escape') {
+    e.preventDefault()
+    post('/key', { key: 'Escape' })
+  }
 })
 
 // A link to another place of the page opens it in this tab's session; with a modifier, or the middle

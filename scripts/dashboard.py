@@ -10,12 +10,15 @@ Safety, because the page can see the code and will be able to act on runs:
 - changes are POST only, with a JSON body and, when the browser sends one, a loopback Origin
   (the one exception: a tab's stream opens at the location in the page's address, which only
   moves that tab's own view);
+- an action runs only a command from the screen model's action table, built there from the run's
+  snapshot: a request names a key, never a command or its arguments;
 - no CORS headers are ever sent, and the page loads nothing from the internet.
 
 One server per project: its port, token and process id are in `<state>/dashboard.json`, so a
 second `serve` finds the live one. The page (`web/`) renders any screen generically; it gets the
-screen over a server-sent events stream and sends keys, clicks and locations (`/go`, for the
-browser's back and forward) as small POSTs, each answered with the new screen. What is open lives in
+screen over a server-sent events stream and sends keys, clicks, the filter's text (`/filter`) and
+locations (`/go`, for the browser's back and forward) as small POSTs, each answered with the new
+screen. An action's key runs `supersprint.py` through `cli_runner`, in the project's root. What is open lives in
 the page's address, so a reload or a second tab opens the stream at it. Standard library only.
 """
 
@@ -29,6 +32,7 @@ import os
 import secrets
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -56,6 +60,8 @@ LIVE_EVERY = 1.0  # seconds between refreshes while the run is live: elapsed tim
 IDLE_EVERY = 3.0  # otherwise: enough to notice a run that starts
 KEEP_SESSION = 60.0  # seconds a tab's session outlives its stream, for a reconnect
 MAX_BODY = 64 * 1024
+MAX_FILTER = 200  # characters of a filter, more than any ticket name
+COMMAND_TIMEOUT = 60  # seconds an action's command may take; each only asks or starts (--detach), so this guards a hang
 HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
@@ -130,12 +136,34 @@ class DashboardServer(ThreadingHTTPServer):
         remove_record(self.state_dir, self.token)
 
 
+def cli_runner(state_dir: Path, root: Path | str | None) -> screens.Runner:
+    """What runs the actions' commands: `supersprint.py <argv>` with the project's config, in its
+    root, as a list (no shell). It answers (exit code, stdout, stderr); a command that does not end
+    in time is an error."""
+    script = Path(__file__).resolve().parent / "supersprint.py"
+    config = Path(state_dir) / "config.json"
+    cwd = str(root or Path(state_dir).parent)
+
+    def run(argv: list[str]) -> tuple[int, str, str]:
+        cmd = [sys.executable, str(script), *(["--config", str(config)] if config.is_file() else []), *argv]
+        try:
+            done = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=COMMAND_TIMEOUT,
+                                  stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return 1, "", f"`supersprint.py {' '.join(argv)}` did not finish in {COMMAND_TIMEOUT} s."
+        return done.returncode, done.stdout, done.stderr
+
+    return run
+
+
 def make_server(state_dir: Path, port: int = 0, session_factory: Callable[[], object] | None = None,
-                clock: Callable[[], int] = runmodel.clock) -> DashboardServer:
+                clock: Callable[[], int] = runmodel.clock,
+                run_command: screens.Runner | None = None) -> DashboardServer:
     """A dashboard server for the state folder, bound to 127.0.0.1:`port` (0: any free one), not
-    yet serving. Each browser tab gets its own session from `session_factory`."""
+    yet serving. Each browser tab gets its own session from `session_factory`; the default one runs
+    its actions' commands through `run_command`."""
     state_dir = Path(state_dir)
-    factory = session_factory or (lambda: screens.Session(state_dir, clock, None, screens.RunReader(state_dir)))
+    factory = session_factory or (lambda: screens.Session(state_dir, clock, run_command, screens.RunReader(state_dir)))
     return DashboardServer(state_dir, port, factory)
 
 
@@ -249,7 +277,7 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length) or b"{}")
         except (ValueError, UnicodeDecodeError):
             return self._refuse(400, "Bad JSON")
-        if not isinstance(body, dict) or path not in ("/key", "/click", "/go"):
+        if not isinstance(body, dict) or path not in ("/key", "/click", "/go", "/filter"):
             return self._refuse(404, "Not found")
         found = self.server.tab(str(body.get("tab") or ""), create=False)
         if found is None:
@@ -261,6 +289,8 @@ class Handler(BaseHTTPRequestHandler):
                 tab.session.press(str(body.get("key", "")))
             elif path == "/go":
                 tab.session.goto(str(body.get("at", "")))
+            elif path == "/filter":
+                tab.session.set_filter(str(body.get("text", ""))[:MAX_FILTER], body.get("done") is True)
             else:
                 tab.session.click(str(body.get("row", "")))
             if json.dumps(tab.session.screen(), sort_keys=True) != before:
@@ -422,7 +452,7 @@ def serve(state_dir: Path, root: Path | str | None = None, port: int | None = No
     `show_token` (a detached server, whose output goes to a log) the printed address leaves the
     token out: it is only in the owner-only record, where `serve` finds it."""
     out = out or sys.stdout
-    server = bind(state_dir, port)
+    server = bind(state_dir, port, run_command=cli_runner(state_dir, root))
     write_record(server, root)
 
     def on_signal(signum, frame):
