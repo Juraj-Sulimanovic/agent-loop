@@ -230,11 +230,15 @@ usage per finished agent, a liveness signal, and a stop command.
     run model's `snapshot.json`, which the runner keeps in the run folder (`scripts/runmodel.py`), and
     asks `supersprint.py snapshot <run>` when there is no file, the file has a shape the panel does not
     know, or the runner is gone. A shape the panel does not know is declined, never misread: the last
-    good snapshot stays. For the drill-down and the factory screens it still reads the run folder
-    itself. All reads go through the mod engine interface.
+    good snapshot stays. For the drill-down it asks `supersprint.py detail <run> <ticket> [agent]` when
+    a ticket or agent opens and while it shows (again when the run writes something, and for an open
+    ticket of a live run every 10 s, for its diff), and for the Board, Runs and Ship screens it asks
+    `supersprint.py factory` on a slow cadence. It reads no other file of a run; the only other look
+    at the runs folder is which run is newest (the run.json written last). All reads and commands go
+    through the mod engine interface.
   - **Activity parser**: given an agent's streamed log and its tool, returns what the agent did and
-    said, for the agent drill-down. One parser per tool; unknown formats yield nothing rather than
-    failing. The run screen's agent rows come from the snapshot.
+    said, for the agent drill-down and the run screen's agent rows. It is part of the run model
+    (`scripts/runmodel.py`): one parser per tool; unknown formats yield nothing rather than failing.
   - **Views**: Run, Ticket, Agent, Board, Runs, Ship and Help. Each takes the snapshot and the UI
     state and returns a tree. No reads inside views.
   - **Navigation state**: the current screen, the stack of opened items, the focused row per screen, the
@@ -324,8 +328,9 @@ These are the additions the runner makes. Existing files keep their meaning.
 ## Testing Decisions
 
 - A good test drives the panel the way a person does and checks what they see: mount the pane or band
-  with a fake project (the run model's golden snapshot files, a run folder as file contents for the
-  drill-down, fake process results), press keys, and assert on the drawn text. Tests do not reach into internal state or helper functions.
+  with a fake project (the run model's golden snapshot files, and for the drill-down and the factory
+  screens the golden output of `supersprint.py detail` and `supersprint.py factory` as fake process
+  results), press keys, and assert on the drawn text. Tests do not reach into internal state or helper functions.
 - **Seam 1, the panel (existing, highest)**: the mod test harness that mounts the pane and band against
   mocked filesystem, process and clock calls, as the current panel tests do. Every panel story is tested
   here: live phase changes (advance the fake clock and change a file, expect the new count), liveness
@@ -339,9 +344,11 @@ These are the additions the runner makes. Existing files keep their meaning.
   adapter tests do. Covers parsing the claude stream's result event into the same structured answer as
   before, usage extraction per tool, and the log being written while output arrives.
 - No new seams are introduced. Reading a run folder (phases, agent activity from stream logs, usage,
-  liveness) is tested in the run model's tests against golden snapshot files
-  (`tests/test_runmodel.py`); the panel's tests are fed those same goldens through
-  `panel/hooks/goldens.test-data.ts`, which `UPDATE_GOLDEN=1` writes with them.
+  liveness, the detail of a ticket or agent, the factory) is tested in the run model's tests against
+  golden files (`tests/test_runmodel.py`, `tests/test_detail.py`, `tests/test_factory.py`); the
+  panel's tests are fed those same goldens through `panel/hooks/goldens.test-data.ts`, written with
+  them by `UPDATE_GOLDEN=1 python3 -m unittest tests.test_detail tests.test_factory
+  tests.test_runmodel` (the run model last).
 - One manual smoke per slice in a scratch repo with a real run, watching the pane live, before the slice
   is called done.
 

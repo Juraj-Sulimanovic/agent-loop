@@ -5,14 +5,15 @@ import type { Announced, Nav, NavItem, Place, Snapshot } from '../types'
 
 import { actionById, type ActionCtx } from './actions'
 import { back, boardKey, EMPTY, escaped, focused, kindOf, moved, opened, rows, screen, shipKey, top } from './nav'
-import { forget, load, loadDetail, loadFactory } from './reader'
+import { detail as askDetail, factory as askFactory, forget, load } from './reader'
 import { band, pane } from './views'
 import type { Act } from './views'
 
 // A live view of the newest supersprint run in this project. reader.ts reads the run model's
-// snapshot (the runner's snapshot.json, or the CLI) and turns the opened ticket or agent into its
-// detail; nav.ts says what the keys do; views.tsx draws it. This module keeps that state, refreshes
-// it, and hooks the band, the pane and its keys.
+// snapshot (the runner's snapshot.json, or the CLI) and asks the run model's CLI for the detail of
+// the opened ticket or agent (`detail`) and for the Board, Runs and Ship screens (`factory`); nav.ts
+// says what the keys do; views.tsx draws it. This module keeps that state, refreshes it, and hooks
+// the band, the pane and its keys.
 
 const PANE = 'supersprint'
 const TICK_MS = 1000 // a live run refreshes every second: only what changed is read again
@@ -24,8 +25,8 @@ const snapshot = atom({ plugin: 'supersprint', key: 'snapshot' } as const, null,
 const newest = atom({ plugin: 'supersprint', key: 'newest' } as const, null, { shape: 'newest-2' }) // the live run: band and notifications
 const announced = atom({ plugin: 'supersprint', key: 'announced' } as const, null, { shape: 'announced-1' })
 const nav = atom({ plugin: 'supersprint', key: 'nav' } as const, EMPTY, { shape: 'nav-2' })
-const detail = atom({ plugin: 'supersprint', key: 'detail' } as const, null, { shape: 'detail-1' })
-const factory = atom({ plugin: 'supersprint', key: 'factory' } as const, null, { shape: 'factory-1' })
+const detail = atom({ plugin: 'supersprint', key: 'detail' } as const, null, { shape: 'detail-2' })
+const factory = atom({ plugin: 'supersprint', key: 'factory' } as const, null, { shape: 'factory-2' })
 const findingsText = atom({ plugin: 'supersprint', key: 'findings' } as const, '', { shape: 'findings-1' })
 
 let lastLoad = 0
@@ -33,11 +34,14 @@ let inFlight: Promise<void> | null = null // a slow refresh (git in many worktre
 let factoryAt = 0
 const FACTORY_MS = 10_000 // the board, past runs and ship list: slow, and not on the run's one-second tick
 
-// The detail of what is open, read again: on each refresh while it shows, and when it opens.
+// The detail of what is open, asked again: on each refresh while it shows, and when it opens. A
+// screen change asks outside the refresh's guard, so answers can arrive out of order: one is kept
+// only if what it was asked for is still open.
 async function refreshDetail($: EngineInterface) {
   const item = top(await read($, nav))
   const s = await read($, snapshot)
-  const next = item && s ? await loadDetail($, item, s) : null
+  const next = item && s ? await askDetail($, item, s) : null
+  if (JSON.stringify(top(await read($, nav))) !== JSON.stringify(item)) return
   const before = await read($, detail)
   if (JSON.stringify(before) !== JSON.stringify(next)) await update($, detail, () => next)
 }
@@ -62,15 +66,16 @@ async function refresh($: EngineInterface, force: boolean) {
   await notify($, live)
 }
 
-// The board, the past runs and what is ready to ship. Only while one of those screens shows, and
-// not on every tick: the CLI and the run folders are read at most every ten seconds.
+// The board, the past runs and what is ready to ship, from `supersprint.py factory`. Only while one
+// of those screens shows, and not on every tick: asked at most every ten seconds. Its board takes
+// "In a run" from the newest run, whatever the pane shows.
 async function refreshFactory($: EngineInterface, force = false) {
   const n = await read($, nav)
   if (n.place === 'run') return
   const now = await $.clock.now()
   if (!force && now - factoryAt < FACTORY_MS) return
   factoryAt = now
-  const next = await loadFactory($, await read($, newest)) // "In a run" is the live run, whatever the pane shows
+  const next = await askFactory($)
   if (next) await update($, factory, () => next)
 }
 

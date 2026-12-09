@@ -11,8 +11,8 @@ opened ticket or agent (`Detailer`).
 The runner rewrites the snapshot in the run folder as the run moves (`runner.SnapshotWriter`);
 `read` returns that file, or builds one for a run without it. Standard library only.
 
-The rules are the panel's run reader and activity parser, ported case for case. Keep them in step
-with `panel/hooks/reader.ts` and `panel/hooks/activity.ts` until the panel reads this snapshot.
+This module is the only reader of a run folder's meaning. The panel reads the snapshot file and asks
+`supersprint.py` for the rest (`snapshot`, `detail`, `factory`), and the dashboard reads it here.
 """
 
 from __future__ import annotations
@@ -1219,7 +1219,7 @@ def detail(run_dir: Path, snap: dict, ticket: str, label: str | None = None, now
 
 # --- the factory: the board, past runs and what is ready to ship -----------------------------------
 #
-# Ported from the panel's reader (`loadFactory`). The board and the ship list come from the CLI's
+# What the panel's Board, Runs and Ship screens show. The board and the ship list come from the CLI's
 # output (`tickets --all`, `handoffs`, `stack plan`), which `supersprint.py factory` gathers; a part
 # that could not be read is None and leaves its part empty. Past runs come from the runs' snapshots.
 

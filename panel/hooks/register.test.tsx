@@ -1,8 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import type { Snapshot } from '../types'
+import type { NavItem, Snapshot } from '../types'
 
-import { GOLDEN } from './goldens.test-data'
+import { DETAIL, FACTORY, GOLDEN } from './goldens.test-data'
 import { EMPTY, escaped, opened } from './nav'
 import { phaseMark } from './views'
 
@@ -43,26 +43,19 @@ const START = GOLDEN['mid-build']!.nowMs // 11:40:00
 const golden = (name: string): Snapshot => JSON.parse(JSON.stringify(GOLDEN[name]))
 const tk = (s: Snapshot, id: string) => s.tickets.find(t => t.id === id)!
 
-// The run the tests watch is the run model's snapshot file. The raw run folder below is what the
-// drill-down and the factory screens still read; it is the same run mid-build: #824 has two
-// reviewers running, #825 is ready, #826 was deferred and #827 waits for #824.
+// The run the tests watch is the run model's snapshot file: the run mid-build, where #824 has two
+// reviewers running, #825 is ready, #826 was deferred and #827 waits for #824. The drill-down and the
+// factory screens are what `supersprint.py detail` and `supersprint.py factory` print: the run
+// model's goldens, as fake process results. No other file of the run is there to read.
 type Fixture = {
   now: number
   snap: Snapshot | null // <run>/snapshot.json; null: no file
   snapMtime: number
   snapText?: string // what a read of the file gives instead, when set: a damaged file
-  tickets: Record<string, object>
-  finished: string | null
-  files: Record<string, number> // run folder file -> mtime
-  log: string[]
-  beatAgeMs: number | null // how old heartbeat.json is; null: none
   pidAlive: boolean
-  contents: Record<string, string> // result files the panel reads
-  others: Record<string, string> // files outside the run folder, by absolute path
-  stat: string // what git diff --stat prints for a worktree
   hasRun: boolean // the run folder exists yet
   cli: Record<string, { stdout: string; exitCode?: number; stderr?: string }> // supersprint.py args -> answer
-  history: { id: string; started: string; finished: string | null; mtimeMs: number; files: { name: string; mtimeMs: number; body?: string }[]; snap?: Snapshot }[]
+  history: { id: string; mtimeMs: number; snap?: Snapshot }[] // past runs: their run.json's mtime, and snapshot
 }
 
 function fixture(): Fixture {
@@ -70,38 +63,7 @@ function fixture(): Fixture {
     now: START,
     snap: golden('mid-build'),
     snapMtime: START,
-    finished: null,
-    tickets: {
-      '824': { ref: '#824', name: 'Show runs without reading their payload', stage: 'review-spec', rounds: 1, risk: 'high' },
-      '825': { ref: '#825', name: 'Filter runs', stage: 'done', status: 'ready' },
-      '826': { ref: '#826', name: 'Export runs', stage: 'done', status: 'deferred', why: 'overlaps #824 on runs.ts' },
-      '827': { ref: '#827', name: 'Archive runs', stage: 'waiting', why: 'waits for #824' },
-    },
-    files: {
-      '824.plan.prompt.md': at('11:32:32'),
-      '824.plan.json': at('11:33:40'),
-      '824.implement.prompt.md': at('11:33:41'),
-      '824.implement.json': at('11:38:00'),
-      '824.review-spec.prompt.md': at('11:39:58'),
-      '824.review-correctness.prompt.md': at('11:39:58'),
-      '824.review-standards.prompt.md': at('11:39:58'),
-      '824.review-standards.json': at('11:39:59'),
-      '825.implement.prompt.md': at('11:33:41'),
-      '825.implement.json': at('11:36:00'),
-      'run.json': at('11:39:58'),
-      'log.txt': at('11:39:58'),
-    },
-    log: [
-      '2026-10-27T11:32:32 run 20261027-113232: 4 ticket(s)',
-      '2026-10-27T11:33:40 #827: waits for #824',
-      '2026-10-27T11:39:58 #824 review-spec (codex)',
-      '2026-10-27T11:39:58 #824 review-correctness (codex)',
-    ],
-    beatAgeMs: 2000,
     pidAlive: true,
-    contents: { '824.plan.json': JSON.stringify({ files: ['runs.ts', 'api.ts', 'runs.test.ts'] }) },
-    others: {},
-    stat: '',
     hasRun: true,
     cli: {},
     history: [],
@@ -121,28 +83,29 @@ const answers = (s: Snapshot | object, run = RUN_ID) => {
   fx.cli[`snapshot ${run}`] = { stdout: `${JSON.stringify(s, null, 2)}\n` }
 }
 
-function runJson() {
-  return JSON.stringify({
-    id: RUN_ID,
-    started: '2026-10-27T11:32:32',
-    finished: fx.finished,
-    pid: 4242,
-    agents: { default: 'claude', review: 'codex' },
-    prepared: ['824', '825', '826', '827'].map(id => ({ id, worktree: `/w/${id}`, branch: `feat/${id}`, base: 'origin/main' })),
-    tickets: fx.tickets,
-  })
+const copyOf = <T,>(x: T): T => JSON.parse(JSON.stringify(x))
+const printed = (x: object) => ({ stdout: `${JSON.stringify(x, null, 2)}\n` })
+
+// The CLI's `detail <run> <ticket> [agent]` answers with this detail: a golden, or an edit of one.
+function details(item: NavItem, d: object, run = RUN_ID) {
+  fx.cli[['detail', run, item.id, ...(item.kind === 'agent' ? [item.label] : [])].join(' ')] = printed(d)
 }
 
-const sizeOf = (name: string) => (name === 'run.json' ? runJson().length : (fx.contents[name] ?? 'x').length)
-const entry = (name: string, mtimeMs: number, kind = 'file') => ({ name, kind, size: sizeOf(name), mtimeMs, isLink: false })
+// The CLI's `factory` answers with this; by default it prints the golden of the board test.
+function factoryIs(f: object) {
+  fx.cli.factory = printed(f)
+}
+
+const entry = (name: string, mtimeMs: number) => ({ name, kind: 'dir', size: 0, mtimeMs, isLink: false })
 const fileStat = (body: string, mtimeMs: number) => ({ value: { kind: 'file', size: body.length, mtimeMs, isLink: false } })
-let reads: { name: string; offset?: number; length?: number }[] = [] // what the panel read of the run folder
+let reads: string[] = [] // what the panel read or statted of a run folder, beyond its snapshot and run.json's mtime
+let listed: string[] = [] // the folders it listed
 let snapStats = 0 // stats of the run's snapshot.json
 let snapReads = 0 // reads of it
 let copied: string[] = [] // what the panel put on the clipboard
-let diffs: string[] = [] // what each git diff --stat compared against
 let opens = 0 // how often the panel opened its pane
 let cli: string[][] = [] // supersprint.py argv the panel ran
+let waits: Record<string, number | undefined> = {} // the timeoutMs each supersprint.py command was run with, by command
 let notes: string[] = [] // notifications it raised
 let prompts: string[] = [] // prompts it handed to Claude
 let commands: string[] = [] // slash commands it ran, as typed
@@ -159,18 +122,15 @@ function project(on: any) {
     if (script >= 0) {
       const args = argv.slice(script + 1)
       cli.push(args)
+      waits[args[0]] = e.init?.timeoutMs
       const hit = fx.cli[args.join(' ')]
       if (hit) return { value: { exitCode: hit.exitCode ?? 0, stdout: hit.stdout, stderr: hit.stderr ?? '' } }
       const sub = args[0]
-      if (sub === 'stack') return { value: { exitCode: 1, stdout: '', stderr: 'no ready tickets' } }
       if (sub === 'snapshot') return { value: { exitCode: 1, stdout: '', stderr: 'No runs yet.' } }
-      const stdout = sub === 'findings' ? 'No finding recurred across the last 0 run(s).\n' : sub === 'tickets' || sub === 'handoffs' ? '[]\n' : '{}\n'
+      if (sub === 'detail') return { value: { exitCode: 1, stdout: '', stderr: `No ticket ${args[2]} in run ${args[1]}` } }
+      if (sub === 'factory') return { value: { exitCode: 0, ...printed(FACTORY.board!), stderr: '' } }
+      const stdout = sub === 'findings' ? 'No finding recurred across the last 0 run(s).\n' : '{}\n'
       return { value: { exitCode: 0, stdout, stderr: '' } }
-    }
-    if (argv.includes('merge-base')) return { value: { exitCode: 0, stdout: 'f0rk000\n', stderr: '' } }
-    if (argv.includes('--stat')) {
-      diffs.push(argv[argv.length - 1] as string)
-      return { value: { exitCode: 0, stdout: fx.stat, stderr: '' } }
     }
     return { value: { exitCode: 0, stdout: '/repo/.git\n', stderr: '' } }
   })
@@ -200,52 +160,32 @@ function project(on: any) {
   })
   on('fs.exists', (_: unknown, e: any) => ({ value: e.path === `${STATE}/config.json` || e.path === `${STATE}/runs` }))
   on('fs.list', (_: unknown, e: any) => {
-    if (e.path === `${STATE}/runs`) {
-      const runs = fx.hasRun ? [entry(RUN_ID, START, 'dir')] : []
-      for (const h of fx.history) runs.push(entry(h.id, h.mtimeMs, 'dir'))
-      return { value: runs }
-    }
-    const past = fx.history.find(h => e.path === `${STATE}/runs/${h.id}`)
-    if (past) return { value: past.files.map(f => entry(f.name, f.mtimeMs)) }
-    const files = Object.entries(fx.files).map(([name, mtime]) => entry(name, mtime))
-    if (fx.beatAgeMs !== null) files.push(entry('heartbeat.json', clock.now() - fx.beatAgeMs))
-    return { value: files }
+    listed.push(e.path)
+    if (e.path !== `${STATE}/runs`) return { value: [] }
+    return { value: [...(fx.hasRun ? [entry(RUN_ID, START)] : []), ...fx.history.map(h => entry(h.id, h.mtimeMs))] }
   })
+  // Which run is newest is the run.json written last: its mtime is all the panel may learn of it.
   on('fs.stat', (_: unknown, e: any) => {
     if (e.path === `${RUN}/snapshot.json`) {
       snapStats++
       return fx.snap && fx.hasRun ? fileStat(JSON.stringify(fx.snap), fx.snapMtime) : { deny: 'ENOENT' }
     }
+    if (e.path === `${RUN}/run.json`) return fileStat('{}', at('11:39:58'))
     const past = fx.history.find(h => e.path.startsWith(`${STATE}/runs/${h.id}/`))
-    if (e.path.endsWith('/snapshot.json')) return past?.snap ? fileStat(JSON.stringify(past.snap), past.mtimeMs) : { deny: 'ENOENT' }
-    if (past) return fileStat('{}', past.mtimeMs) // its run.json
-    return fileStat(runJson(), fx.files['run.json']!)
+    if (past && e.path.endsWith('/snapshot.json')) return past.snap ? fileStat(JSON.stringify(past.snap), past.mtimeMs) : { deny: 'ENOENT' }
+    if (past && e.path.endsWith('/run.json')) return fileStat('{}', past.mtimeMs)
+    reads.push(`stat ${e.path}`)
+    return { deny: 'ENOENT' }
   })
   on('fs.read', (_: unknown, e: any) => {
-    if (e.path in fx.others) return { value: fx.others[e.path] }
-    const past = fx.history.find(h => e.path.startsWith(`${STATE}/runs/${h.id}/`))
-    if (past) {
-      const name = e.path.slice(`${STATE}/runs/${past.id}/`.length)
-      if (name === 'snapshot.json' && past.snap) return { value: JSON.stringify(past.snap) }
-      if (name === 'run.json') return { value: JSON.stringify({ id: past.id, started: past.started, finished: past.finished, tickets: {} }) }
-      const file = past.files.find(f => f.name === name)
-      if (file?.body !== undefined) return { value: file.body }
-      return { deny: 'ENOENT' }
-    }
     if (e.path === `${RUN}/snapshot.json`) {
       snapReads++
       if (fx.snapText !== undefined) return { value: fx.snapText }
       return fx.snap ? { value: JSON.stringify(fx.snap) } : { deny: 'ENOENT' }
     }
-    if (e.path === `${RUN}/run.json`) return { value: runJson() }
-    if (e.path === `${RUN}/log.txt`) return { value: fx.log.join('\n') + '\n' }
-    const name = e.path.slice(RUN.length + 1)
-    reads.push({ name, offset: e.offset, length: e.length })
-    const all = fx.contents[name]
-    if (all !== undefined) {
-      const from = e.offset ?? 0
-      return { value: all.slice(from, e.length === undefined ? undefined : from + e.length) }
-    }
+    const past = fx.history.find(h => e.path === `${STATE}/runs/${h.id}/snapshot.json`)
+    if (past?.snap) return { value: JSON.stringify(past.snap) }
+    reads.push(e.path)
     return { deny: 'ENOENT' }
   })
   on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
@@ -256,12 +196,13 @@ async function start($: any, on: any, change?: (f: Fixture) => void) {
   fx = fixture()
   stateAt('/repo/.git/supersprint')
   reads = []
+  listed = []
   snapStats = 0
   snapReads = 0
   copied = []
-  diffs = []
   opens = 0
   cli = []
+  waits = {}
   notes = []
   prompts = []
   commands = []
@@ -324,6 +265,30 @@ function claudeSpec(s: Snapshot): Snapshot {
   const a = tk(s, '824').running.find(x => x.label === 'review-spec')!
   Object.assign(a, { tool: 'claude', model: 'claude-opus-5-5', action: 'Bash pytest -k runs -q', contextTokens: 620004, contextPct: 62 })
   return s
+}
+
+// --- what `detail` prints, as the run model would ------------------------------------------------
+
+const TICKET_824: NavItem = { kind: 'ticket', id: '824' }
+const agent824 = (label: string): NavItem => ({ kind: 'agent', id: '824', label })
+
+// The detail of that spec reviewer: the claude golden, with what its stream says in this run.
+function claudeAgent(): any {
+  return Object.assign(copyOf(DETAIL['claude-agent']!), {
+    model: 'claude-opus-5-5',
+    startMs: tk(golden('mid-build'), '824').running.find(x => x.label === 'review-spec')!.startMs,
+    feed: [
+      { kind: 'tool', text: 'Read /w/824/app/runs.ts' },
+      { kind: 'tool', text: 'Bash pytest -k runs -q' },
+    ],
+  })
+}
+
+// #824 mid-build with its spec reviewer on claude, as the ticket and the agent drill-down see it.
+function specOnClaude(f: Fixture) {
+  f.snap = claudeSpec(golden('mid-build'))
+  details(TICKET_824, DETAIL['running-ticket']!)
+  details(agent824('review-spec'), claudeAgent())
 }
 
 test('the phase a ticket is in is blue, and an empty one runs instead of sitting gray', () => {
@@ -738,24 +703,6 @@ test('a run without a snapshot file asks the CLI, at most every five seconds', a
 
 // --- what each agent is doing ----------------------------------------------------------------
 
-// An agent log as the runner writes it: the command, then one JSON event per line.
-const streamLog = (cmd: string, events: object[]) => `$ ${cmd}\n--- stdout\n${events.map(e => JSON.stringify(e)).join('\n')}\n`
-const claudeCall = (name: string, input: object, context: number) => ({
-  type: 'assistant',
-  message: {
-    model: 'claude-opus-5-5',
-    role: 'assistant',
-    content: [{ type: 'tool_use', id: 'toolu_0', name, input }],
-    usage: { input_tokens: 4, cache_creation_input_tokens: 20000, cache_read_input_tokens: context - 20004, output_tokens: 20 },
-  },
-})
-const CLAUDE_LOG = streamLog('claude -p --output-format stream-json --verbose --json-schema {…}', [
-  { type: 'system', subtype: 'init', model: 'claude-opus-5-5', tools: ['Bash', 'Read'] },
-  claudeCall('Read', { file_path: '/w/824/app/runs.ts' }, 21004),
-  { type: 'user', message: { role: 'user', content: [{ tool_use_id: 'toolu_0', type: 'tool_result', content: 'export function runs() {}' }] } },
-  claudeCall('Bash', { command: 'pytest -k runs -q', description: 'Run the runs tests' }, 620004),
-])
-
 test('a running agent shows its tool, model, latest tool call and context', async ($, on) => {
   await start($, on, f => {
     f.snap = golden('streams')
@@ -843,28 +790,7 @@ test('a refresh while a row is focused keeps the focus on it', async ($, on) => 
 // #824 with a plan, a first review that found things (one refuted), a fix round and a handoff.
 function reviewed(f: Fixture) {
   Object.assign(tk(f.snap!, '824'), { stage: 'done', phase: 'Done', status: 'ready', running: [] })
-  f.tickets['824'] = { ...(f.tickets['824'] as object), stage: 'done', status: 'ready', commit: 'abc1234' }
-  Object.assign(f.files, {
-    '824.round0.json': at('11:39:59'),
-    '824.fix1.prompt.md': at('11:40:00'),
-    '824.fix1.json': at('11:41:00'),
-    '824.review-spec.json': at('11:39:59'),
-    '824.review-correctness.json': at('11:39:59'),
-    '824.handoff.prompt.md': at('11:41:10'),
-    '824.handoff.json': at('11:42:00'),
-  })
-  f.contents['824.plan.json'] = JSON.stringify({ summary: 'Read only the run headers.', files: ['runs.ts', 'api.ts'] })
-  f.contents['824.round0.json'] = JSON.stringify({
-    findings: [
-      { severity: 'minor', file: 'api.ts', line: 3, issue: 'A name reads oddly.', lens: 'standards' },
-      { severity: 'major', file: 'runs.ts', line: 12, issue: 'The payload is still read for archived runs.', lens: 'correctness', verified: true },
-    ],
-    refuted: [{ severity: 'blocker', file: 'runs.ts', line: 40, issue: 'The cache is never cleared.', lens: 'correctness' }],
-  })
-  f.contents['824.fix1.json'] = JSON.stringify({ summary: 'Archived runs now skip the payload too.' })
-  f.others[`${STATE}/handoffs/824.md`] = '---\nid: 824\n---\n\n## Summary\nRuns load without their payload.\n'
-  f.stat = ' runs.ts | 12 ++++++++----\n api.ts  |  4 ++--\n 2 files changed, 10 insertions(+), 6 deletions(-)\n'
-  f.log = [...f.log, '2026-10-27T11:42:00 #824 ready']
+  details(TICKET_824, DETAIL['reviewed-ticket']!)
 }
 
 test('Enter on a ticket shows its plan, findings by severity, fixes, change, handoff note and copy keys', async ($, on) => {
@@ -883,7 +809,6 @@ test('Enter on a ticket shows its plan, findings by severity, fixes, change, han
   expect(await text(ui, /→ fix 1/)).toMatch(/fix 1: Archived runs now skip the payload too\./)
   expect((await ui.find({ type: 'Code' }))?.text).toMatch(/2 files changed, 10 insertions/)
   expect(await text(ui, /against origin\/main/)).toBeDefined()
-  expect(diffs).toEqual(['f0rk000']) // from where it branched off, not the base's tip
   expect((await ui.find({ type: 'Markdown' }))?.text).toMatch(/Runs load without their payload/) // the note without its front matter
 
   await ui.press({ key: 'copy-branch' })
@@ -893,11 +818,7 @@ test('Enter on a ticket shows its plan, findings by severity, fixes, change, han
 })
 
 test('Enter on a ticket then on an agent, then back twice, returns to the same row', async ($, on) => {
-  await start($, on, f => {
-    f.snap = claudeSpec(golden('mid-build'))
-    f.files['824.review-spec.log'] = at('11:39:59')
-    f.contents['824.review-spec.log'] = CLAUDE_LOG
-  })
+  await start($, on, specOnClaude)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'key-down' })
   await ui.press({ key: 't:824' }) // Enter on the focused row presses it
@@ -919,12 +840,9 @@ test('Enter on a ticket then on an agent, then back twice, returns to the same r
 })
 
 test('a finished agent shows its answer, usage and the start of its prompt; p shows the whole prompt', async ($, on) => {
-  await start($, on, f => {
-    f.contents['824.review-standards.json'] = JSON.stringify({
-      findings: [{ severity: 'minor', issue: 'A name reads oddly.' }],
-      usage: { tool: 'codex', model: 'gpt-5', inputTokens: 30000, outputTokens: 2000, costUsd: 0.12, durationMs: 61000, exitCode: 0 },
-    })
-    f.contents['824.review-standards.prompt.md'] = Array.from({ length: 45 }, (_, i) => `line ${i + 1}`).join('\n')
+  await start($, on, () => {
+    details(TICKET_824, DETAIL['running-ticket']!)
+    details(agent824('review-standards'), DETAIL['finished-agent']!)
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 't:824' })
@@ -1034,25 +952,65 @@ test('Escape undoes one layer at a time, help, filter field, screen, filter, the
   expect(n.viewRun).toBeNull()
 })
 
-test('an open agent is read again only when its files change', async ($, on) => {
-  const clock = await start($, on, f => {
-    f.snap = claudeSpec(golden('mid-build'))
-    f.files['824.review-spec.log'] = at('11:39:59')
-    f.contents['824.review-spec.log'] = CLAUDE_LOG
-  })
+test('an open agent is asked again only when the run changes', async ($, on) => {
+  const clock = await start($, on, specOnClaude)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 't:824' })
   await ui.press({ key: 'a:824:review-spec' })
-  const detailReads = () => reads.filter(r => r.name.startsWith('824.review-spec.')).length
-  const before = detailReads()
+  const asks = () => cli.filter(a => a[0] === 'detail').length
+  const before = asks()
+  expect(cli.at(-1)).toEqual(['detail', RUN_ID, '824', 'review-spec'])
   await clock.advance(1000)
   await clock.advance(1000)
-  expect(detailReads()).toBe(before) // nothing changed: nothing read
-  fx.contents['824.review-spec.log'] = CLAUDE_LOG + JSON.stringify(claudeCall('Edit', { file_path: '/w/824/app/api.ts' }, 630004)) + '\n'
-  fx.files['824.review-spec.log'] = at('11:40:02')
+  expect(asks()).toBe(before) // only the clock moved: not asked again
+  const more = claudeAgent()
+  more.feed = [...more.feed, { kind: 'tool', text: 'Edit /w/824/app/api.ts' }]
+  details(agent824('review-spec'), more)
+  write({ ...claudeSpec(golden('mid-build')), lastChangeMs: at('11:40:02') }) // its log was written
   await clock.advance(1000)
-  expect(detailReads()).toBeGreaterThan(before)
+  expect(asks()).toBe(before + 1)
   expect(await text(ui, /⚙ Edit/)).toMatch(/Edit \/w\/824\/app\/api\.ts/) // the feed shows the new call
+  await ui.unmount()
+})
+
+test('the drill-down and the factory screens read no file of the run but its snapshot', async ($, on) => {
+  await start($, on, f => {
+    specOnClaude(f)
+    f.history = [{ id: '20261027-100000', mtimeMs: at('10:00:00'), snap: { ...golden('finished'), runId: '20261027-100000' } }]
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 't:824' })
+  expect(await text(ui, /^Agents · 5/)).toBeDefined()
+  await ui.press({ key: 'a:824:review-spec' })
+  expect(await text(ui, /⚙ Read/)).toBeDefined()
+  await ui.press({ key: 'key-place-board' })
+  expect(await text(ui, /#901/)).toMatch(/waiting on #900/)
+  await ui.press({ key: 'key-place-runs' })
+  expect(await text(ui, /20261027-100000/)).toMatch(/finished/)
+  await ui.press({ key: 'key-place-ship' })
+  expect(await text(ui, /#825/)).toMatch(/filter the runs list/)
+  expect(reads).toEqual([])
+  expect(listed.filter(path => path !== `${STATE}/runs`)).toEqual([])
+  expect(cli.filter(a => a[0] === 'factory')).not.toHaveLength(0)
+  await ui.unmount()
+})
+
+test('a factory part that failed empties only its own section, and the panel waits out the parts', async ($, on) => {
+  await start($, on, () => {
+    const factory = copyOf(FACTORY.board!)
+    factory.ship = []
+    factory.errors = ['`stack plan`: timed out after 30 seconds']
+    factoryIs(factory)
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'key-place-board' })
+  expect(await text(ui, /#901/)).toMatch(/waiting on #900/)
+  await ui.press({ key: 'key-place-runs' })
+  expect(await text(ui, /20261027-113232/)).toMatch(/running/)
+  await ui.press({ key: 'key-place-ship' })
+  expect(await text(ui, /Nothing is ready to ship/)).toBeDefined()
+  // `factory` gives each part 30 s and then reads every run: the panel must wait clearly longer.
+  expect(waits.factory).toBeGreaterThanOrEqual(60_000)
   await ui.unmount()
 })
 
@@ -1163,22 +1121,7 @@ test('findings shows the CLI text, including where to fix it, without a confirma
 })
 
 test('the board selects tickets and starts or plans them; ship asks Claude', async ($, on) => {
-  await start($, on, f => {
-    f.cli['tickets --all'] = {
-      stdout: JSON.stringify([
-        { id: '900', ref: '#900', name: 'Ready one', status: 'ready', reason: '' },
-        { id: '901', ref: '#901', name: 'Blocked one', status: 'blocked', reason: 'waiting on #900' },
-      ]),
-    }
-    f.cli['handoffs'] = {
-      stdout: JSON.stringify([
-        { id: '825', status: 'ready', title: 'Filter runs', risk: 'high', body: '## Commit message\nfilter the runs list\n\n## Decisions\n- keep the index\n' },
-        { id: '826', status: 'needs-human', title: 'Export runs', body: '' },
-        { id: '830', status: 'shipped', title: 'Old one', pr: 'https://github.com/acme/repo/pull/12', body: '' },
-      ]),
-    }
-    f.cli['stack plan'] = { stdout: JSON.stringify({ stacks: [{ tickets: [{ id: '825' }] }] }) }
-  })
+  await start($, on, () => factoryIs(FACTORY.board!)) // the board test's golden: 900 and 901 open, 825 ready, 826 needs you, 830 shipped
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'key-place-board' })
   expect(await text(ui, /^Ready /)).toMatch(/Ready/)
@@ -1213,20 +1156,10 @@ test('the board selects tickets and starts or plans them; ship asks Claude', asy
 
 test('runs lists past runs and opens one', async ($, on) => {
   await start($, on, f => {
-    const t0 = at('10:00:00')
-    f.history = [
-      {
-        id: '20261027-100000',
-        started: '2026-10-27T10:00:00',
-        finished: '2026-10-27T10:20:00',
-        mtimeMs: t0,
-        files: [
-          { name: 'run.json', mtimeMs: t0 },
-          { name: '1.plan.json', mtimeMs: t0, body: JSON.stringify({ usage: { costUsd: 1.5 } }) },
-        ],
-        snap: { ...golden('finished'), runId: '20261027-100000' },
-      },
-    ]
+    f.history = [{ id: '20261027-100000', mtimeMs: at('10:00:00'), snap: { ...golden('finished'), runId: '20261027-100000' } }]
+    const factory = copyOf(FACTORY.board!)
+    factory.runs.find(r => r.id === '20261027-100000')!.costUsd = 1.5
+    factoryIs(factory)
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'key-place-runs' })
@@ -1369,17 +1302,7 @@ test('a narrow one-line band puts the state and needs-you first, so the time lef
 
 test('a past run open in the pane leaves the band and the notifications on the newest run', async ($, on) => {
   const clock = await start($, on, f => {
-    const t0 = at('10:00:00')
-    f.history = [
-      {
-        id: '20261027-100000',
-        started: '2026-10-27T10:00:00',
-        finished: '2026-10-27T10:20:00',
-        mtimeMs: t0,
-        files: [{ name: 'run.json', mtimeMs: t0 }],
-        snap: { ...golden('finished'), runId: '20261027-100000' },
-      },
-    ]
+    f.history = [{ id: '20261027-100000', mtimeMs: at('10:00:00'), snap: { ...golden('finished'), runId: '20261027-100000' } }]
   })
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await ui.press({ key: 'key-place-runs' })

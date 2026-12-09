@@ -2,13 +2,19 @@
 --all`, `handoffs`, `stack plan`) and the runs' snapshots, and printed by `supersprint.py factory`.
 The inputs are the panel's board test, one for one.
 
+tests/golden/factory/board.json is what the command prints for those inputs; the panel's Board, Runs
+and Ship tests are fed it (panel/hooks/goldens.test-data.ts, written by tests.test_runmodel). Write
+both again, in this order, the run model last:
+
     python3 -m unittest discover -s tests
+    UPDATE_GOLDEN=1 python3 -m unittest tests.test_detail tests.test_factory tests.test_runmodel
 """
 
 from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -140,6 +146,31 @@ class CommandTest(Base):
         self.assertEqual(done.returncode, 0, done.stderr)
         f = json.loads(done.stdout)
         self.assertEqual((f["errors"], f["ship"]), ([], []))
+
+
+GOLDEN = runcase.GOLDEN.parent / "factory"
+PAST_RUN = "20261027-100000"
+
+
+class GoldenTest(unittest.TestCase):
+    """The factory of the panel's board test, as `supersprint.py factory` prints it, against its
+    golden file: the board, ship list and two runs, a past finished one and the newest mid-build."""
+
+    def test_board_golden(self):
+        def snap(name: str) -> dict:
+            return json.loads((runcase.GOLDEN / f"{name}.json").read_text(encoding="utf-8"))
+        past = {**snap("finished"), "runId": PAST_RUN, "startedMs": ms("2026-10-27T10:00:00"),
+                "nowMs": ms("2026-10-27T10:20:00"), "finishedMs": ms("2026-10-27T10:20:00")}
+        newest = snap("mid-build")
+        out = runmodel.factory(TICKETS, NOTES, STACK, [past, newest], newest["nowMs"])
+        out["errors"] = []  # the command's shape: no part failed
+        printed = json.dumps(out, indent=2, ensure_ascii=False) + "\n"
+        golden = GOLDEN / "board.json"
+        if os.environ.get("UPDATE_GOLDEN"):
+            golden.parent.mkdir(parents=True, exist_ok=True)
+            golden.write_text(printed, encoding="utf-8")
+        self.assertEqual(printed, golden.read_text(encoding="utf-8"))
+        self.assertEqual([r["id"] for r in out["runs"]], [runcase.RUN_ID, PAST_RUN])
 
 
 if __name__ == "__main__":

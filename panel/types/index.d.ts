@@ -99,7 +99,8 @@ export type Nav = {
   findings: boolean // the recurring-findings overlay is open
 }
 
-// The factory screens, read from the CLI on a slow cadence and cached.
+// The factory screens: `supersprint.py factory` (runmodel.factory), asked on a slow cadence and cached.
+// Its `errors` are left out.
 export type BoardColumn = 'Ready' | 'Blocked' | 'In a run' | 'Needs you' | 'Ready to ship'
 
 export type BoardCard = { id: string; ref: string; name: string; column: BoardColumn; reason: string }
@@ -128,7 +129,8 @@ export type ShipCard = {
 
 export type Factory = { board: BoardCard[]; runs: PastRun[]; ship: ShipCard[]; at: number }
 
-// --- detail of one opened item, read when it is opened and on each refresh while it shows ---
+// --- detail of one opened item: `supersprint.py detail` (runmodel.Detailer), asked when it opens and
+// again while it shows. Its full `diff` and `pr` are left out: the panel shows the diff stat ---
 
 export type Finding = {
   severity: string
