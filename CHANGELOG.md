@@ -3,6 +3,15 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org/); before 1.0, a
 minor version can change configuration keys, and its entry says how to update.
 
+## Unreleased
+
+### Changed
+
+- **The panel reads a run only through the run model.** Its ticket and agent drill-down asks
+  `supersprint.py detail`, and its Board, Runs and Ship screens ask `supersprint.py factory`, so the
+  panel, the dashboard and the CLI show the same numbers and words. The panel reads no run file but
+  `snapshot.json`.
+
 ## 0.12.0 (2026-12-07)
 
 agent-loop is now **supersprint**, a Devōt project.

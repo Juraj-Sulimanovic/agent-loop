@@ -3,10 +3,12 @@ fixture run folders, against golden files, and over a real git repository for th
 
 Each case in tests/fixtures/details/ names a run case (tests/fixtures/runs/), what is opened, and
 what it adds to the run folder. What the detail holds is what the panel's drill-down shows
-(panel/hooks/reader.ts), field for field, plus the full diff and the pull request.
+(panel/hooks/views.tsx), field for field, plus the full diff and the pull request, which the panel
+leaves out. The panel's drill-down tests are fed these goldens (panel/hooks/goldens.test-data.ts,
+written by tests.test_runmodel), so write them again in this order, the run model last:
 
     python3 -m unittest tests.test_detail
-    UPDATE_GOLDEN=1 python3 -m unittest tests.test_detail   # write the golden files again
+    UPDATE_GOLDEN=1 python3 -m unittest tests.test_detail tests.test_factory tests.test_runmodel
 """
 
 from __future__ import annotations

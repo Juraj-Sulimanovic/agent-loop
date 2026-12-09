@@ -1,0 +1,92 @@
+{
+  "board": [
+    {
+      "id": "900",
+      "ref": "#900",
+      "name": "Ready one",
+      "column": "Ready",
+      "reason": ""
+    },
+    {
+      "id": "901",
+      "ref": "#901",
+      "name": "Blocked one",
+      "column": "Blocked",
+      "reason": "waiting on #900"
+    },
+    {
+      "id": "824",
+      "ref": "#824",
+      "name": "Show runs without reading their payload",
+      "column": "In a run",
+      "reason": ""
+    },
+    {
+      "id": "827",
+      "ref": "#827",
+      "name": "Archive runs",
+      "column": "In a run",
+      "reason": "waits for #824"
+    },
+    {
+      "id": "826",
+      "ref": "#826",
+      "name": "Export runs",
+      "column": "Needs you",
+      "reason": ""
+    },
+    {
+      "id": "825",
+      "ref": "#825",
+      "name": "Filter runs",
+      "column": "Ready to ship",
+      "reason": ""
+    }
+  ],
+  "runs": [
+    {
+      "id": "20261027-113232",
+      "outcome": "running",
+      "startedMs": 1793100752000,
+      "durationMs": 448000,
+      "costUsd": null,
+      "tickets": 4,
+      "ready": 1,
+      "needsYou": 0
+    },
+    {
+      "id": "20261027-100000",
+      "outcome": "finished",
+      "startedMs": 1793095200000,
+      "durationMs": 1200000,
+      "costUsd": 0.3,
+      "tickets": 4,
+      "ready": 1,
+      "needsYou": 1
+    }
+  ],
+  "ship": [
+    {
+      "id": "825",
+      "ref": "#825",
+      "title": "Filter runs",
+      "commit": "filter the runs list",
+      "risk": "high",
+      "stack": "1 of 1",
+      "pr": "",
+      "status": "ready"
+    },
+    {
+      "id": "830",
+      "ref": "#830",
+      "title": "Old one",
+      "commit": "",
+      "risk": "normal",
+      "stack": "",
+      "pr": "https://github.com/acme/repo/pull/12",
+      "status": "shipped"
+    }
+  ],
+  "at": 1793101200000,
+  "errors": []
+}

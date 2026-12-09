@@ -7,6 +7,9 @@ panel/hooks/goldens.test-data.ts; the reading of the folder itself is tested her
 
     python3 -m unittest discover -s tests
     UPDATE_GOLDEN=1 python3 -m unittest tests.test_runmodel   # write the golden files again
+
+goldens.test-data.ts also carries the `detail` and `factory` goldens; to write everything again:
+UPDATE_GOLDEN=1 python3 -m unittest tests.test_detail tests.test_factory tests.test_runmodel
 """
 
 from __future__ import annotations
@@ -37,15 +40,32 @@ ROOT = Path(__file__).resolve().parent.parent
 PANEL_GOLDENS = ROOT / "panel" / "hooks" / "goldens.test-data.ts"
 
 
-def panel_goldens() -> str:
-    """panel/hooks/goldens.test-data.ts, from the golden files."""
-    body = json.dumps({name: json.loads((runcase.GOLDEN / f"{name}.json").read_text(encoding="utf-8")) for name in GOLDEN_CASES},
+def _goldens(folder: Path, names) -> str:
+    return json.dumps({name: json.loads((folder / f"{name}.json").read_text(encoding="utf-8")) for name in names},
                       indent=2, ensure_ascii=False)
-    return ("// The run model's golden snapshots (tests/golden/snapshot), for the panel's tests: the test kit\n"
-            "// imports only code. Written with the goldens by `UPDATE_GOLDEN=1 python3 -m unittest\n"
-            "// tests.test_runmodel`, and checked against them there. Do not edit by hand.\n\n"
-            "import type { Snapshot } from '../types'\n\n"
-            f"export const GOLDEN: Record<string, Snapshot> = {body}\n")
+
+
+def panel_goldens() -> str:
+    """panel/hooks/goldens.test-data.ts, from the golden files: the snapshots (tests/golden/snapshot),
+    and what `detail` and `factory` print (tests/golden/detail, tests/golden/factory). Those two are
+    written by tests.test_detail and tests.test_factory, so after a change write them all again, this
+    module last:
+
+        UPDATE_GOLDEN=1 python3 -m unittest tests.test_detail tests.test_factory tests.test_runmodel
+    """
+    detail = runcase.GOLDEN.parent / "detail"
+    factory = runcase.GOLDEN.parent / "factory"
+    return ("// The run model's golden files, for the panel's tests: the test kit imports only code. GOLDEN\n"
+            "// is the snapshots (tests/golden/snapshot), DETAIL what `supersprint.py detail` prints\n"
+            "// (tests/golden/detail) and FACTORY what `supersprint.py factory` prints (tests/golden/factory).\n"
+            "// Written with the goldens by `UPDATE_GOLDEN=1 python3 -m unittest tests.test_detail\n"
+            "// tests.test_factory tests.test_runmodel` (the run model last), and checked against them there.\n"
+            "// The commands print more than the panel keeps (a ticket's full diff and PR, the factory's errors).\n"
+            "// Do not edit by hand.\n\n"
+            "import type { Detail, Factory, Snapshot } from '../types'\n\n"
+            f"export const GOLDEN: Record<string, Snapshot> = {_goldens(runcase.GOLDEN, GOLDEN_CASES)}\n\n"
+            f"export const DETAIL: Record<string, Detail & {{ diff?: string; pr?: string }}> = {_goldens(detail, sorted(p.stem for p in detail.glob('*.json')))}\n\n"
+            f"export const FACTORY: Record<string, Factory & {{ errors: string[] }}> = {_goldens(factory, sorted(p.stem for p in factory.glob('*.json')))}\n")
 
 
 def claude_call(name: str, inp: dict, context: int) -> dict:
@@ -497,7 +517,7 @@ class PanelTest(unittest.TestCase):
 
     def test_the_panel_tests_are_fed_the_golden_files(self):
         self.assertEqual(PANEL_GOLDENS.read_text(encoding="utf-8"), panel_goldens(),
-                         "write it again: UPDATE_GOLDEN=1 python3 -m unittest tests.test_runmodel")
+                         "write it again: UPDATE_GOLDEN=1 python3 -m unittest tests.test_detail tests.test_factory tests.test_runmodel")
 
 
 if __name__ == "__main__":
