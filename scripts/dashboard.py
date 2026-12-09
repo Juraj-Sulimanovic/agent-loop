@@ -18,7 +18,8 @@ One server per project: its port, token and process id are in `<state>/dashboard
 second `serve` finds the live one. The page (`web/`) renders any screen generically; it gets the
 screen over a server-sent events stream and sends keys, clicks, the filter's text (`/filter`) and
 locations (`/go`, for the browser's back and forward) as small POSTs, each answered with the new
-screen. An action's key runs `supersprint.py` through `cli_runner`, in the project's root. What is open lives in
+screen. An action's key runs `supersprint.py` through `cli_runner`, in the project's root, and the
+Board and Ship read `supersprint.py factory` the same way, once for every tab. What is open lives in
 the page's address, so a reload or a second tab opens the stream at it. Standard library only.
 """
 
@@ -62,6 +63,7 @@ KEEP_SESSION = 60.0  # seconds a tab's session outlives its stream, for a reconn
 MAX_BODY = 64 * 1024
 MAX_FILTER = 200  # characters of a filter, more than any ticket name
 COMMAND_TIMEOUT = 60  # seconds an action's command may take; each only asks or starts (--detach), so this guards a hang
+RUN_TIMEOUT = 600  # `run`: it prepares the worktrees and runs the setup commands before it detaches
 HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
@@ -146,14 +148,34 @@ def cli_runner(state_dir: Path, root: Path | str | None) -> screens.Runner:
 
     def run(argv: list[str]) -> tuple[int, str, str]:
         cmd = [sys.executable, str(script), *(["--config", str(config)] if config.is_file() else []), *argv]
+        timeout = RUN_TIMEOUT if argv[:1] == ["run"] else COMMAND_TIMEOUT
         try:
-            done = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=COMMAND_TIMEOUT,
+            done = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
                                   stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
-            return 1, "", f"`supersprint.py {' '.join(argv)}` did not finish in {COMMAND_TIMEOUT} s."
+            return 1, "", f"`supersprint.py {' '.join(argv)}` did not finish in {timeout} s."
         return done.returncode, done.stdout, done.stderr
 
     return run
+
+
+def factory_source(run_command: screens.Runner) -> Callable[[], dict]:
+    """What reads the Board, Runs and Ship: `supersprint.py factory` through the command runner. A
+    command that fails, or answers something other than JSON, is an error that says why."""
+
+    def read() -> dict:
+        code, out, err = run_command(["factory"])
+        if code != 0:
+            raise RuntimeError((err or out).strip() or "`supersprint.py factory` failed")
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"`supersprint.py factory` did not answer JSON: {e}") from e
+        if not isinstance(data, dict):
+            raise RuntimeError("`supersprint.py factory` did not answer JSON: not an object")
+        return data
+
+    return read
 
 
 def make_server(state_dir: Path, port: int = 0, session_factory: Callable[[], object] | None = None,
@@ -161,9 +183,11 @@ def make_server(state_dir: Path, port: int = 0, session_factory: Callable[[], ob
                 run_command: screens.Runner | None = None) -> DashboardServer:
     """A dashboard server for the state folder, bound to 127.0.0.1:`port` (0: any free one), not
     yet serving. Each browser tab gets its own session from `session_factory`; the default one runs
-    its actions' commands through `run_command`."""
+    its actions' commands through `run_command`, and every tab shares one read of the factory view."""
     state_dir = Path(state_dir)
-    factory = session_factory or (lambda: screens.Session(state_dir, clock, run_command, screens.RunReader(state_dir)))
+    feed = screens.FactoryFeed(factory_source(run_command), clock) if run_command else None
+    factory = session_factory or (lambda: screens.Session(state_dir, clock, run_command,
+                                                          screens.RunReader(state_dir, factory=feed)))
     return DashboardServer(state_dir, port, factory)
 
 

@@ -12,7 +12,8 @@ export type ActionCtx = {
   factory: Factory | null
 }
 
-export type Command = { argv: string[] } | { prompt: string }
+// The CLI's argv, or a slash command run as the person would type it: `/<command> <args>`.
+export type Command = { argv: string[] } | { slash: { command: string; args: string } }
 
 export type Action = {
   id: string
@@ -168,7 +169,7 @@ export const ACTIONS: Action[] = [
     applies: ctx => ctx.place === 'ship' && readyToShip(ctx).length > 0,
     command: ctx => {
       const ids = ctx.nav.selected.length ? ctx.nav.selected : readyToShip(ctx).map(t => t.id)
-      return { prompt: `ship ${refs(ctx, ids)}` }
+      return { slash: { command: 'supersprint:ship', args: refs(ctx, ids) } } // the ship skill runs only when asked for by name
     },
     done: ctx => {
       const ids = ctx.nav.selected.length ? ctx.nav.selected : readyToShip(ctx).map(t => t.id)
