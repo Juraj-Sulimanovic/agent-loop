@@ -1,0 +1,172 @@
+{
+  "about": "the same finding survived a fix: two review rounds, a refuted finding left out, the first round's findings fixed",
+  "case": "mid-build",
+  "overlay": {
+    "now": "2026-10-27T11:50:00",
+    "runChanges": {
+      "finished": "2026-10-27T11:48:00"
+    },
+    "tickets": {
+      "827": {
+        "ref": "#827",
+        "name": "Archive runs",
+        "stage": "done",
+        "status": "deferred",
+        "why": "waits on #824, which did not finish ready"
+      },
+      "824": {
+        "ref": "#824",
+        "name": "Show runs without reading their payload",
+        "stage": "done",
+        "status": "needs-human",
+        "rounds": 1,
+        "risk": "high",
+        "why": "the same issue survived a fix (The payload is still read for archived runs. in runs.ts); rethink the approach"
+      }
+    },
+    "files": {
+      "824.review-spec.json": "2026-10-27T11:40:30",
+      "824.review-correctness.json": "2026-10-27T11:40:30",
+      "824.round0.json": "2026-10-27T11:40:30",
+      "824.fix1.prompt.md": "2026-10-27T11:41:00",
+      "824.fix1.json": "2026-10-27T11:43:00",
+      "824.review1-spec.prompt.md": "2026-10-27T11:43:10",
+      "824.review1-spec.json": "2026-10-27T11:45:00",
+      "824.review1-correctness.prompt.md": "2026-10-27T11:43:10",
+      "824.review1-correctness.json": "2026-10-27T11:46:00",
+      "824.round1.json": "2026-10-27T11:46:00",
+      "run.json": "2026-10-27T11:48:00",
+      "log.txt": "2026-10-27T11:48:00"
+    },
+    "contents": {
+      "824.round0.json": "{\"findings\": [{\"severity\": \"major\", \"file\": \"runs.ts\", \"line\": 12, \"issue\": \"The payload is still read for archived runs.\", \"lens\": \"correctness\", \"verified\": true}, {\"severity\": \"minor\", \"file\": \"api.ts\", \"line\": 3, \"issue\": \"A name reads oddly.\", \"lens\": \"standards\"}], \"refuted\": [{\"severity\": \"blocker\", \"file\": \"runs.ts\", \"line\": 40, \"issue\": \"The cache is never cleared.\", \"lens\": \"correctness\"}]}",
+      "824.round1.json": "{\"findings\": [{\"severity\": \"blocker\", \"file\": \"runs.ts\", \"line\": 14, \"issue\": \"The payload is still read for archived runs.\", \"lens\": \"correctness\", \"verified\": true}]}",
+      "824.fix1.json": "{\"summary\": \"Archived runs skip the payload.\"}"
+    },
+    "logAppend": [
+      "2026-10-27T11:48:00 run 20261027-113232 finished"
+    ]
+  },
+  "cards": [
+    {
+      "id": "824",
+      "ref": "#824",
+      "name": "Show runs without reading their payload",
+      "url": "https://example.com/c/824",
+      "list": "Sprint Backlog",
+      "stage": "ready",
+      "labels": [
+        "api"
+      ],
+      "desc": "",
+      "blockers": [],
+      "status": "in-flight",
+      "reason": "worktree /w/824"
+    },
+    {
+      "id": "825",
+      "ref": "#825",
+      "name": "Filter runs",
+      "url": "https://example.com/c/825",
+      "list": "In Progress",
+      "stage": "doing",
+      "labels": [],
+      "desc": "",
+      "blockers": []
+    },
+    {
+      "id": "826",
+      "ref": "#826",
+      "name": "Export runs",
+      "url": "https://example.com/c/826",
+      "list": "Sprint Backlog",
+      "stage": "ready",
+      "labels": [],
+      "desc": "",
+      "blockers": [],
+      "status": "ready",
+      "reason": ""
+    },
+    {
+      "id": "827",
+      "ref": "#827",
+      "name": "Archive runs",
+      "url": "https://example.com/c/827",
+      "list": "Sprint Backlog",
+      "stage": "ready",
+      "labels": [],
+      "desc": "",
+      "blockers": [
+        "824"
+      ],
+      "status": "blocked",
+      "reason": "waiting on #824"
+    },
+    {
+      "id": "900",
+      "ref": "#900",
+      "name": "Show run sizes",
+      "url": "https://example.com/c/900",
+      "list": "Sprint Backlog",
+      "stage": "ready",
+      "labels": [],
+      "desc": "",
+      "blockers": [],
+      "status": "ready",
+      "reason": ""
+    },
+    {
+      "id": "830",
+      "ref": "#830",
+      "name": "Paginate the runs list",
+      "url": "https://example.com/c/830",
+      "list": "Done",
+      "stage": "done",
+      "labels": [],
+      "desc": "",
+      "blockers": []
+    }
+  ],
+  "notes": [
+    {
+      "id": "825",
+      "title": "Filter runs",
+      "status": "ready",
+      "branch": "feat/825",
+      "base": "main",
+      "updated": "2026-10-27T11:36:30",
+      "run": "20261027-113232",
+      "risk": "normal",
+      "body": "## Summary\nDone.\n\n## Decisions\n- None\n\n## Follow-ups\n- None\n\n## Commit message\nfeat: filter the runs list\n\n## PR title\nFilter runs\n\n## PR changes\n- A filter box above the runs list.\n"
+    },
+    {
+      "id": "830",
+      "title": "Paginate the runs list",
+      "status": "shipped",
+      "branch": "feat/830",
+      "base": "main",
+      "updated": "2026-10-26T16:00:00",
+      "run": "20261027-113232",
+      "risk": "normal",
+      "pr": "https://github.com/acme/app/pull/12",
+      "body": "## Summary\nDone.\n\n## Decisions\n- None\n\n## Follow-ups\n- None\n\n## Commit message\nfeat: paginate the runs list\n\n## PR title\nPaginate the runs list\n\n## PR changes\n- Runs load 50 at a time.\n"
+    }
+  ],
+  "stack": {
+    "stacks": []
+  },
+  "project": {
+    "name": "acme-app",
+    "repo": "acme/app",
+    "base": "origin/main",
+    "sprint": {
+      "name": "Sprint 4",
+      "start": "2026-10-26",
+      "end": "2026-11-06",
+      "goal": "Runs load fast enough to browse a year of them."
+    },
+    "checks": [
+      "python3 -m unittest discover -s tests"
+    ]
+  }
+}

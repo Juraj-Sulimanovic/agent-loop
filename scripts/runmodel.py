@@ -1323,6 +1323,18 @@ def runs(runs_dir: Path) -> list[str]:
     return [name for _, name in sorted(found)]
 
 
+def snapshots(runs_dir: Path, now_ms: int, alive: Callable[[object], bool] | None = None,
+              builder: Builder | None = None) -> list[dict]:
+    """Every run's snapshot under `<state>/runs`, the newest last (`runs`), each with `runId` the
+    folder's name: what a location opens. A run whose run.json can't be read is left out."""
+    out = []
+    for run_id in runs(Path(runs_dir)):
+        snap = read(Path(runs_dir) / run_id, now_ms, alive, builder)
+        if snap is not None:
+            out.append({**snap, "runId": run_id})
+    return out
+
+
 def build(run_dir: Path, now_ms: int | None = None, alive: Callable[[object], bool] | None = None,
           git: Callable[[list[str]], tuple[int, str]] | None = None) -> dict | None:
     """The snapshot of a run folder, built now. None when the folder has no readable run.json."""

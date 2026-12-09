@@ -7,6 +7,13 @@ minor version can change configuration keys, and its entry says how to update.
 
 ### Added
 
+- **`supersprint.py board`: the board as data for the dashboard.** It prints the whole board as one
+  JSON document: six columns (backlog, ready, running, needs you, to ship, shipped), each card with
+  four pipeline dots and one status line in words ("Review round 1 · 2 of 3 lenses", "Stack 2 of 2 ·
+  on #825"), the job strip, what needs you (failing checks with their output, a review that won't
+  converge, a failed handoff, a planner's question, a stopped run), and the actions with the
+  sentence each asks before it runs or the reason it can't. `tickets --board` lists every card on the
+  tracker with its column.
 - **`supersprint.py tui`: the dashboard's screens in the terminal**, for tmux and SSH. It shows the
   same screens as `serve`, with the same keys, live. In a narrow terminal it drops cost, then tokens,
   the context bar and the model before it cuts names. It needs Textual (run it with

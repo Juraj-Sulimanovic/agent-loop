@@ -740,6 +740,16 @@ class HelpTest(ActBase):
     }
     NAV = {"j", "k", "Enter", "Escape", "/", "?", "v", "1", "2", "3", "4"}
 
+    def test_every_action_says_what_it_will_do_and_why_it_cannot(self):
+        # the board asks with the sentence and greys an action out with the reason, also with no run at all
+        bare = (screens.Context("run", None, None), screens.Context("board", None, None))
+        for a in screens.ACTIONS:
+            self.assertIsNotNone(a.sentence, a.id)
+            self.assertIsNotNone(a.why_not, a.id)
+            for c in bare:
+                self.assertRegex(a.sentence(c), r"^[A-Z].*\?", a.id)
+                self.assertRegex(a.why_not(c), r"^[A-Z].*\.$", a.id)
+
     def test_every_action_is_offered_with_its_key_where_it_applies_and_nothing_else_is(self):
         self.assertEqual(set(self.CASES), {a.id for a in screens.ACTIONS})
         keys = {a.key for a in screens.ACTIONS}
