@@ -202,6 +202,24 @@ class ShipStackTest(unittest.TestCase):
         self.assertTrue(Path(wt3, "main.py").is_file())
         self.assertIn(f"commit: {git('-C', wt3, 'rev-parse', 'HEAD')}", (self.state / "handoffs" / "3.md").read_text())
 
+    def test_tickets_each_amended_by_hand_keep_their_own_commit_on_the_old_tip_below(self):
+        """The developer amended #1, #2 and #3 each in place: #2 still sits on #1's old commit and #3 on
+        #2's. Every handoff commit is gone, and no branch tip is under a ticket. A ticket's own commit
+        is the one above the parent of its old handoff commit."""
+        self.finished(["1", "2", "3"])
+        self.stack("build")
+        wts = {n: str(self.worktree(n)) for n in "123"}
+        old = {n: git("-C", wts[n], "rev-parse", "HEAD") for n in "123"}
+        # amend top-down so each branch keeps the old commit of the one below it
+        for n in "321":
+            git("-C", wts[n], "commit", "-q", "--amend", "-m", f"feat: ticket {n}, amended")
+        out = self.stack("build")
+        s = out["stacks"][0]
+        self.assertEqual([t["status"] for t in s["tickets"]], ["built"] * 3, s["tickets"])
+        for below, n in (("main", "1"), ("feat/1-one", "2"), ("feat/2-two", "3")):
+            self.assertEqual(git("-C", wts[n], "log", "--format=%s", f"{below}..HEAD"), f"feat: ticket {n}, amended")
+            self.assertNotEqual(git("-C", wts[n], "rev-parse", "HEAD"), old[n])
+
     def test_own_commits_are_unknown_when_nothing_below_is_in_the_history(self):
         self.finished(["1", "2", "3"])
         self.stack("build")

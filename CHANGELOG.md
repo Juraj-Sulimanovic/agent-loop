@@ -12,6 +12,14 @@ minor version can change configuration keys, and its entry says how to update.
   panel, the dashboard and the CLI show the same numbers and words. The panel reads no run file but
   `snapshot.json`.
 
+## 0.12.1 (2026-12-08)
+
+### Fixed
+
+- **ship** finds a ticket's own commit after you amended it and the tickets below it in place. Each
+  ticket still sits on the old commit of the one below it, which is no branch tip any more, so ship
+  stopped with "its own commits are unknown". It now reads where the old handoff commit sat.
+
 ## 0.12.0 (2026-12-07)
 
 agent-loop is now **supersprint**, a Devōt project.
