@@ -1246,19 +1246,24 @@ def board(tickets: list[dict] | None, notes: list[dict] | None, snap: dict | Non
         status = t.get("status")
         column = {"ready": "Ready", "blocked": "Blocked", "in-flight": "In a run"}.get(status) if tid else None
         if column:
-            cards[tid] = {"id": tid, "ref": t.get("ref") or f"#{tid}", "name": t.get("name") or "", "column": column,
+            cards[tid] = {"id": tid, "ref": t.get("ref") or ref_for(tid), "name": t.get("name") or "", "column": column,
                           "reason": t.get("reason") or ""}
     for n in notes or []:
         tid = str(n.get("id") or "")
         column = {"needs-human": "Needs you", "ready": "Ready to ship"}.get(n.get("status")) if tid else None
         if column:
             prev = cards.get(tid, {})
-            cards[tid] = {"id": tid, "ref": prev.get("ref") or f"#{tid}", "name": n.get("title") or prev.get("name") or "",
+            cards[tid] = {"id": tid, "ref": prev.get("ref") or ref_for(tid), "name": n.get("title") or prev.get("name") or "",
                           "column": column, "reason": prev.get("reason", "") if column == "Needs you" else ""}
     for t in (snap or {}).get("tickets", []):
         if t["phase"] != "Done" and t["status"] not in NOT_OPEN:
             cards[t["id"]] = {"id": t["id"], "ref": t["ref"], "name": t["name"], "column": "In a run", "reason": t["why"]}
     return sorted(cards.values(), key=lambda c: (COLUMNS.index(c["column"]), _natural(c["ref"])))
+
+
+def ref_for(tid: str) -> str:
+    """A ticket's ref when no one gave it, as the tracker writes it: #812 for a number, ABC-12 as is."""
+    return f"#{tid}" if tid.isdigit() else tid
 
 
 def ship_list(notes: list[dict] | None, stack: dict | None, cards: list[dict]) -> list[dict]:
@@ -1277,7 +1282,7 @@ def ship_list(notes: list[dict] | None, stack: dict | None, cards: list[dict]) -
         if not tid or n.get("status") not in ("ready", "shipped"):
             continue
         card = by_id.get(tid, {})
-        out.append({"id": tid, "ref": card.get("ref") or f"#{tid}", "title": n.get("title") or card.get("name") or "",
+        out.append({"id": tid, "ref": card.get("ref") or ref_for(tid), "title": n.get("title") or card.get("name") or "",
                     "commit": commit_line(n.get("body") or ""), "risk": n.get("risk") or "normal",
                     "stack": where.get(tid, ""), "pr": n.get("pr") or "", "status": n["status"]})
     return out

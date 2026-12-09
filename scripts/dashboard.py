@@ -63,6 +63,7 @@ KEEP_SESSION = 60.0  # seconds a tab's session outlives its stream, for a reconn
 MAX_BODY = 64 * 1024
 MAX_FILTER = 200  # characters of a filter, more than any ticket name
 COMMAND_TIMEOUT = 60  # seconds an action's command may take; each only asks or starts (--detach), so this guards a hang
+RUN_TIMEOUT = 600  # `run`: it prepares the worktrees and runs the setup commands before it detaches
 HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
@@ -147,11 +148,12 @@ def cli_runner(state_dir: Path, root: Path | str | None) -> screens.Runner:
 
     def run(argv: list[str]) -> tuple[int, str, str]:
         cmd = [sys.executable, str(script), *(["--config", str(config)] if config.is_file() else []), *argv]
+        timeout = RUN_TIMEOUT if argv[:1] == ["run"] else COMMAND_TIMEOUT
         try:
-            done = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=COMMAND_TIMEOUT,
+            done = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
                                   stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
-            return 1, "", f"`supersprint.py {' '.join(argv)}` did not finish in {COMMAND_TIMEOUT} s."
+            return 1, "", f"`supersprint.py {' '.join(argv)}` did not finish in {timeout} s."
         return done.returncode, done.stdout, done.stderr
 
     return run

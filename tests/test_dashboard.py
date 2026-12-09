@@ -252,6 +252,19 @@ class ActTest(Base):
         self.assertTrue(err.strip())
 
 
+class TimeoutTest(Base):
+    def test_a_run_may_take_long_enough_to_prepare_its_worktrees(self):
+        """`run --detach` prepares the worktrees and runs the setup commands before it detaches."""
+        seen = []
+        done = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(dashboard.subprocess, "run", lambda cmd, **kw: (seen.append(kw["timeout"]), done)[1]):
+            run = dashboard.cli_runner(self.state, self.tmp)
+            run(["stop", "x"])
+            run(["run", "900", "--detach"])
+        self.assertEqual(seen, [dashboard.COMMAND_TIMEOUT, dashboard.RUN_TIMEOUT])
+        self.assertGreaterEqual(dashboard.RUN_TIMEOUT, 600)
+
+
 class FactoryTest(Base):
     """The Board, Runs and Ship read `supersprint.py factory` through the command runner, once for every
     tab of the server."""

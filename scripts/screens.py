@@ -458,12 +458,11 @@ class FactoryFeed:
                 self.asked_at is None or self.clock() - self.asked_at >= FACTORY_EVERY_MS)
             if due:
                 self.asked_at = self.clock()
-                self.thread = threading.Thread(target=self._read, daemon=True)
-        if due:
-            if self.background:
-                self.thread.start()
-            else:
-                self._read()
+                if self.background:
+                    self.thread = threading.Thread(target=self._read, daemon=True)
+                    self.thread.start()  # under the lock: the next look sees it alive
+        if due and not self.background:
+            self._read()
         with self.lock:
             return self.data, self.at, self.error
 
@@ -1051,7 +1050,7 @@ class Session:
             order = [i for i, c in self.cards.items() if c["column"] in STARTABLE]
             focused = self.focus[2:] if self.focus and self.focus.startswith("b:") else None
             chosen = tuple(i for i in order if i in self.selected) or ((focused,) if focused in order else ())
-            refs = " ".join(self.cards[i]["ref"] if i in self.cards else f"#{i}" for i in chosen)
+            refs = " ".join(self.cards[i]["ref"] if i in self.cards else runmodel.ref_for(i) for i in chosen)
             return Context("board", None, None, chosen, refs)
         if self.place != "run" or self.snap is None:
             return Context(self.kind(), None, None)

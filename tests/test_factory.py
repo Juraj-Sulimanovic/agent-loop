@@ -76,6 +76,14 @@ class ShipTest(Base):
         ])
 
 
+class RefTest(unittest.TestCase):
+    def test_a_ticket_not_on_the_board_gets_the_tracker_s_ref(self):
+        notes = [{"id": "ABC-3", "status": "shipped", "title": "Old", "body": ""},
+                 {"id": "41", "status": "needs-human", "title": "Stuck", "body": ""}]
+        f = runmodel.factory([], notes, None, [], 0)
+        self.assertEqual([t["ref"] for t in f["ship"]], ["ABC-3"])
+        self.assertEqual([c["ref"] for c in f["board"]], ["#41"])
+
 class RunsTest(Base):
     def test_past_runs_newest_first_with_outcome_duration_cost_and_counts(self):
         live = self.snap(name="live")
@@ -94,23 +102,29 @@ class CommandTest(Base):
 
     def test_factory_prints_the_board_runs_and_ship_list(self):
         case = fixture()
-        case["handoffs"] = {"825": "---\nid: 825\nstatus: ready\ntitle: Filter runs\nrisk: high\n---\n\n## Commit message\nfilter the runs list\n"}
+        case["handoffs"] = {"825": "---\nid: 825\nstatus: ready\ntitle: Filter runs\nrisk: high\nbranch: feat/825\nbase: main\n"
+                                   f"worktree: {self.tmp / 'wt'}\n"
+                                   "---\n\n## Commit message\nfilter the runs list\n"}
         run_dir = runcase.materialize(case, self.tmp)
         state = run_dir.parent.parent
         (state / "tickets.json").write_text(json.dumps([
             {"id": "900", "name": "Ready one", "status": "Sprint Backlog"},
             {"id": "901", "name": "Blocked one", "status": "Sprint Backlog", "blockers": ["900"]},
         ]))
-        subprocess.run(["git", "init", "-q"], cwd=self.tmp, check=True)
+        git = lambda *a: subprocess.run(["git", *a], cwd=self.tmp, check=True, capture_output=True)  # noqa: E731
+        git("init", "-q", "-b", "main")
+        git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "base")
+        git("worktree", "add", "-q", str(self.tmp / "wt"), "-b", "feat/825")
         done = subprocess.run([sys.executable, str(SCRIPT), "--config", str(state / "config.json"), "factory"],
                               cwd=self.tmp, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         f = json.loads(done.stdout)
         self.assertEqual(sorted(f), ["at", "board", "errors", "runs", "ship"])
+        self.assertEqual(f["errors"], [])
         board = {c["ref"]: c["column"] for c in f["board"]}
         self.assertEqual((board.get("#900"), board.get("#901"), board.get("#825")), ("Ready", "Blocked", "Ready to ship"))
         self.assertEqual([r["id"] for r in f["runs"]], [runcase.RUN_ID])
-        self.assertEqual([(t["ref"], t["commit"]) for t in f["ship"]], [("#825", "filter the runs list")])
+        self.assertEqual([(t["ref"], t["commit"], t["stack"]) for t in f["ship"]], [("#825", "filter the runs list", "1 of 1")])
         for e in f["errors"]:  # a part that crashed says how, not "Traceback (most recent call last):"
             self.assertNotIn("Traceback", e)
             self.assertRegex(e, r"^`[a-z -]+`: \S")
