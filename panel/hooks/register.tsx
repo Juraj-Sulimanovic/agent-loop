@@ -164,7 +164,7 @@ async function ctxOf($: EngineInterface): Promise<ActionCtx | null> {
 }
 
 // The first press of an action asks; the second runs it. Findings and a failed command skip the
-// second press. A command is the CLI; shipping is a prompt handed to Claude. The panel never
+// second press. A command is the CLI; shipping runs the ship skill's slash command. The panel never
 // writes a run file itself.
 async function perform($: EngineInterface, id: string) {
   const action = actionById(id)
@@ -176,8 +176,8 @@ async function perform($: EngineInterface, id: string) {
   }
   await setNav($, n => ({ ...n, pending: null, notice: '' }))
   const command = action.command(ctx)
-  if ('prompt' in command) {
-    await $.prompt.submit({ text: command.prompt })
+  if ('slash' in command) {
+    await $.command.run(command.slash)
     await setNav($, n => ({ ...n, notice: action.done(ctx, ''), selected: [] }))
     return
   }

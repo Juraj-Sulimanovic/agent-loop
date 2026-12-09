@@ -317,8 +317,9 @@ These are the additions the runner makes. Existing files keep their meaning.
 - The Board reads the tickets through the existing CLI (tickets with status and reason) on a slow
   cadence, not on every refresh, and caches the result.
 - Starting a sprint from the Board runs the same detached run command the sprint skill uses.
-- Ship hands the selected ready tickets to Claude through the prompt ("ship #825 #827"), so the ship
-  skill's approval step stays with the user and Claude.
+- Ship hands the selected ready tickets to Claude by running the ship skill's slash command
+  ("/supersprint:ship #825 #827"), since that skill runs only when asked for by name; its approval step
+  stays with the user and Claude.
 
 ## Testing Decisions
 

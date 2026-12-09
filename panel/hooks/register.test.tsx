@@ -145,6 +145,7 @@ let opens = 0 // how often the panel opened its pane
 let cli: string[][] = [] // supersprint.py argv the panel ran
 let notes: string[] = [] // notifications it raised
 let prompts: string[] = [] // prompts it handed to Claude
+let commands: string[] = [] // slash commands it ran, as typed
 const asked = () => cli.filter(a => a[0] === 'snapshot').length
 
 // Returns the mocked clock: advancing it fires the panel's refresh timer.
@@ -192,6 +193,10 @@ function project(on: any) {
     const text = typeof e?.text === 'string' ? e.text : ''
     prompts.push(text || Object.keys(e ?? {}).join(','))
     return { text: text || 'submitted' }
+  })
+  on('command.run', (_: unknown, e: any) => {
+    commands.push(`/${e.command}${e.args ? ` ${e.args}` : ''}`)
+    return { text: '' }
   })
   on('fs.exists', (_: unknown, e: any) => ({ value: e.path === `${STATE}/config.json` || e.path === `${STATE}/runs` }))
   on('fs.list', (_: unknown, e: any) => {
@@ -259,6 +264,7 @@ async function start($: any, on: any, change?: (f: Fixture) => void) {
   cli = []
   notes = []
   prompts = []
+  commands = []
   change?.(fx)
   const clock = project(on)
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
@@ -1199,7 +1205,8 @@ test('the board selects tickets and starts or plans them; ship asks Claude', asy
   expect(await text(ui, /#830/)).toMatch(/https:\/\/github.com\/acme\/repo\/pull\/12/)
   await ui.press({ key: 'key-ship' })
   await ui.press({ key: 'key-ship' })
-  expect(prompts).toEqual(['ship #825'])
+  expect(commands).toEqual(['/supersprint:ship #825'])
+  expect(prompts).toEqual([])
   expect(await text(ui, /Asked Claude to ship #825/)).toBeDefined()
   await ui.unmount()
 })
