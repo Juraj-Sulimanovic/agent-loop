@@ -3,6 +3,14 @@
 All notable changes. Versions follow [semantic versioning](https://semver.org/); before 1.0, a
 minor version can change configuration keys, and its entry says how to update.
 
+## 0.12.1 (2026-12-08)
+
+### Fixed
+
+- **ship** finds a ticket's own commit after you amended it and the tickets below it in place. Each
+  ticket still sits on the old commit of the one below it, which is no branch tip any more, so ship
+  stopped with "its own commits are unknown". It now reads where the old handoff commit sat.
+
 ## 0.12.0 (2026-12-07)
 
 agent-loop is now **supersprint**, a Devōt project.

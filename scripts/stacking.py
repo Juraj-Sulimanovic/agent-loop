@@ -96,15 +96,16 @@ def own_commits(wt: str | Path, t: dict, onto: str = "") -> list[str] | None:
     """A ticket's own commits, oldest first: its handoff `commit:` and every commit after it.
     When the developer rebased it by hand, that commit is gone: then they are the commits on top
     of `onto`, if it sits on it, else on top of the tip the ticket below had before this build
-    rewrote it, else on top of the branch it does sit on. [] when it has none yet (staged only);
-    None when unknown."""
+    rewrote it, else on top of the branch it does sit on, else on top of what its old commit sat
+    on (`<commit>^`, when the ticket below was amended too). [] when it has none yet (staged
+    only); None when unknown."""
     c = t.get("commit") or ""
     if not c:
         return []
     if rev(wt, c) and is_ancestor(wt, c, "HEAD"):
         return out(wt, "rev-list", "--reverse", "--first-parent", f"{c}^..HEAD").splitlines() or None
     # `belowWas`: its parent's tip before this build (`build`); `sitsOn`: the branch ship found under it (`sits_on`)
-    for below in (onto, t.get("belowWas") or "", t.get("sitsOn") or ""):
+    for below in (onto, t.get("belowWas") or "", t.get("sitsOn") or "", f"{c}^"):
         commit = rev(wt, below) if below else ""
         if commit and is_ancestor(wt, commit, "HEAD"):
             return out(wt, "rev-list", "--reverse", "--first-parent", f"{commit}..HEAD").splitlines() or None
