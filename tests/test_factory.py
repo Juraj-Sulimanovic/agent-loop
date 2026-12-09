@@ -61,8 +61,8 @@ class BoardTest(Base):
         self.assertEqual(([c["ref"] for c in f["board"]], f["ship"]), (["#900", "#901"], []))
 
     def test_board_ids_sort_by_number_within_a_column(self):
-        tickets = [{"id": i, "ref": f"#{i}", "name": i, "status": "ready", "reason": ""} for i in ("1000", "99", "DSH-10", "DSH-9")]
-        self.assertEqual([c["id"] for c in runmodel.factory(tickets, [], {}, [], 0)["board"]], ["99", "1000", "DSH-9", "DSH-10"])
+        tickets = [{"id": i, "ref": f"#{i}", "name": i, "status": "ready", "reason": ""} for i in ("1000", "99", "ABC-10", "ABC-9")]
+        self.assertEqual([c["id"] for c in runmodel.factory(tickets, [], {}, [], 0)["board"]], ["99", "1000", "ABC-9", "ABC-10"])
 
 
 class ShipTest(Base):
@@ -114,6 +114,18 @@ class CommandTest(Base):
         for e in f["errors"]:  # a part that crashed says how, not "Traceback (most recent call last):"
             self.assertNotIn("Traceback", e)
             self.assertRegex(e, r"^`[a-z -]+`: \S")
+
+
+    def test_an_empty_board_and_nothing_to_ship_are_not_errors(self):
+        run_dir = runcase.materialize(fixture(), self.tmp)
+        state = run_dir.parent.parent
+        (state / "tickets.json").write_text("[]")
+        subprocess.run(["git", "init", "-q"], cwd=self.tmp, check=True)
+        done = subprocess.run([sys.executable, str(SCRIPT), "--config", str(state / "config.json"), "factory"],
+                              cwd=self.tmp, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        f = json.loads(done.stdout)
+        self.assertEqual((f["errors"], f["ship"]), ([], []))
 
 
 if __name__ == "__main__":

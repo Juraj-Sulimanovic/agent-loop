@@ -257,7 +257,7 @@ class FactoryTest(Base):
     tab of the server."""
 
     VIEW = {"board": [{"id": "900", "ref": "#900", "name": "Ready one", "column": "Ready", "reason": ""}],
-            "runs": [], "ship": [], "at": 0, "errors": {}}
+            "runs": [], "ship": [], "at": 0, "errors": []}
 
     def test_every_tab_shares_one_read_of_the_factory(self):
         calls: list[list[str]] = []

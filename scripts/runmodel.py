@@ -1228,7 +1228,7 @@ NOT_OPEN = {"ready", "deferred", "stopped", "planned", "needs-human"}
 
 
 def _natural(ref: str) -> list:
-    """A ref as a sort key that orders the numbers in it by value: #99 before #1000, DSH-9 before DSH-10."""
+    """A ref as a sort key that orders the numbers in it by value: #99 before #1000, ABC-9 before ABC-10."""
     return [(0, int(part), "") if part.isdigit() else (1, 0, part.lower()) for part in re.findall(r"\d+|\D+", ref)]
 
 

@@ -1015,6 +1015,27 @@ class BoardTest(FactoryBase):
         self.assertIn("Ready · 1", self.titles(sc))
         self.assertFalse(sc["live"])
 
+    def test_a_filter_keeps_the_tickets_it_hides_selected(self):
+        s = self.session()
+        s.press("1")
+        self.move_to(s, "b:900")
+        s.press("v")
+        s.press("/")
+        s.set_filter("blocked", done=True)
+        self.move_to(s, "b:901")
+        s.press("v")
+        s.press("Escape")  # the filter clears: #900 is still selected
+        self.assertEqual(s.press("g")["notice"], "press g again to start #900 #901")
+
+    def test_start_and_plan_are_offered_only_on_tickets_that_can_start(self):
+        s = self.session()
+        s.press("1")
+        self.move_to(s, "b:901")  # blocked: `run` says why it skips it
+        self.assertIn("g", {k["press"] for k in s.screen()["keys"]})
+        for key in ("b:824", "b:826", "b:825"):  # in a run, needs you, ready to ship
+            self.move_to(s, key)
+            self.assertFalse({"g", "p"} & {k["press"] for k in s.screen()["keys"]}, key)
+
     def test_the_filter_finds_a_ticket_on_the_board(self):
         s = self.session()
         s.press("1")
@@ -1062,11 +1083,13 @@ class ShipTest(FactoryBase):
         s = self.session()
         sc = s.press("4")
         [request] = self.rows(sc, "request")
-        self.assertEqual((text_of(request["cells"]), request["link"]), ("ship #825", {"copy": "ship #825"}))
+        # the ship skill runs only when the person asks for it, so the request is its slash command
+        self.assertEqual((text_of(request["cells"]), request["link"]),
+                         ("/supersprint:ship #825", {"copy": "/supersprint:ship #825"}))
         s.press("j")
         sc = s.press("Enter")
         self.assertEqual(self.texts(sc, "ready")[0][:2], "● ")
-        self.assertEqual(text_of(self.rows(sc, "request")[0]["cells"]), "ship #825")
+        self.assertEqual(text_of(self.rows(sc, "request")[0]["cells"]), "/supersprint:ship #825")
         self.assertEqual({k["press"] for k in sc["keys"]} & {a.key for a in screens.ACTIONS}, set())
         self.assertEqual(self.cli.calls, [])
 

@@ -355,7 +355,8 @@ def focusable(rows: list[dict]) -> list[str]:
 
 # --- the factory screens: Board, Runs and Ship -------------------------------------------------------
 #
-# Their rows are keyed b:<id> (a board card), r:<run> (a run) and s:<id> (a ticket ready to ship). The
+# Their rows are keyed b:<id> (a board card), r:<run> (a run), s:<id> (a ticket ready to ship) and
+# x:<id> (a shipped one, not focusable). The
 # board and the ship list come from the factory view (`runmodel.factory`, through a FactoryFeed); the
 # runs from the runs' snapshots.
 
@@ -393,16 +394,20 @@ def runs_screen(runs: list[dict]) -> dict:
     return screen("runs", [], [{"key": "runs", "title": f"Runs · {len(runs)}", "rows": rows or [row("none", [cell("No runs yet.", "dim")])]}])
 
 
+def ready_to_ship(f: dict) -> list[dict]:
+    return [t for t in f["ship"] if t["status"] == "ready"]
+
+
 def ship_request(f: dict, selected: list[str]) -> str:
-    """The request to give the agent, as the panel hands it to Claude: the chosen tickets, else every
-    ready one."""
-    ready = [t for t in f["ship"] if t["status"] == "ready"]
+    """The request to give the agent for the chosen tickets, else every ready one: the ship skill's
+    slash command, since that skill runs only when the person asks for it."""
+    ready = ready_to_ship(f)
     chosen = [t for t in ready if t["id"] in selected] or ready
-    return "ship " + " ".join(t["ref"] for t in chosen)
+    return "/supersprint:ship " + " ".join(t["ref"] for t in chosen)
 
 
 def ship_screen(f: dict, selected: list[str], query: str) -> dict:
-    ready = [t for t in f["ship"] if t["status"] == "ready"]
+    ready = ready_to_ship(f)
     shown = [t for t in ready if matches(query, t["id"], t["ref"], t["title"])]
     shipped = [t for t in f["ship"] if t["status"] == "shipped"]
     sections = []
@@ -860,6 +865,7 @@ Runner = Callable[[list[str]], tuple[int, str, str]]  # argv for supersprint.py 
 PLACES = {"1": "board", "2": "runs", "3": "run", "4": "ship"}  # the panel's keys
 FACTORY_PLACES = ("board", "runs", "ship")
 FILTERED = {"run", "board", "ship"}  # the screens `/` filters
+STARTABLE = {"Ready", "Blocked"}  # the board's columns a sprint starts from; `run` says why it skips a blocked one
 SELECTED_ROW = {"board": "b:", "ship": "s:"}  # the screens whose rows are selected, by their key's prefix
 
 
@@ -892,6 +898,7 @@ class Session:
         self.rows: list[str] = []
         self.snap: dict | None = None  # the shown run's snapshot, which the actions read
         self.cards: dict[str, dict] = {}  # the board's cards by id, for the refs of the chosen tickets
+        self.selectable: set[str] = set()  # the tickets the Board or Ship lists, filtered or not
         self.selected: list[str] = []  # tickets marked on the Board or Ship
         self.filter = ""
         self.filtering = False  # the filter field is open
@@ -980,8 +987,8 @@ class Session:
         if focus not in self.rows:
             fallback = ticket_key(ticket_of(focus)) if focus and focus.startswith("a:") else None
             self.focus = fallback if fallback in self.rows else None
-        prefix = SELECTED_ROW.get(self.place)
-        self.selected = [i for i in self.selected if prefix and f"{prefix}{i}" in self.rows]
+        # what the board no longer lists is no longer selected; what the filter hides still is
+        self.selected = [i for i in self.selected if self.place in SELECTED_ROW and i in self.selectable]
         if self.pending and self._asked() is None:
             self.pending = None  # what it asked about changed: the second press must not run something else
         return self._show(base)
@@ -1006,6 +1013,7 @@ class Session:
             sc["live"] = True  # a renderer looks again soon, so the board shows as soon as it is read
             return sc
         self.cards = {c["id"]: c for c in data["board"]}
+        self.selectable = set(self.cards) if self.place == "board" else {t["id"] for t in ready_to_ship(data)}
         sc = board_screen(data, self.selected, self.filter) if self.place == "board" else ship_screen(data, self.selected, self.filter)
         line = [cell(f"read {short(max(0, now - at))} ago", "dim")]
         if error:
@@ -1038,10 +1046,11 @@ class Session:
 
     def _context(self) -> Context:
         if self.place == "board":
+            # the tickets that can start (Ready, Blocked), in the board's order, whatever the order
+            # they were selected in; else the focused one
+            order = [i for i, c in self.cards.items() if c["column"] in STARTABLE]
             focused = self.focus[2:] if self.focus and self.focus.startswith("b:") else None
-            order = list(self.cards)  # the board's order, whatever the order they were selected in
-            chosen = tuple(sorted(self.selected, key=lambda i: order.index(i) if i in order else len(order)))
-            chosen = chosen or ((focused,) if focused else ())
+            chosen = tuple(i for i in order if i in self.selected) or ((focused,) if focused in order else ())
             refs = " ".join(self.cards[i]["ref"] if i in self.cards else f"#{i}" for i in chosen)
             return Context("board", None, None, chosen, refs)
         if self.place != "run" or self.snap is None:
@@ -1079,12 +1088,14 @@ class Session:
         if self.run_command is None:
             self.said = ("This view can't run commands.", "error")
         else:
+            argv = action.argv(c)
             try:
-                code, out, err = self.run_command(action.argv(c))
+                code, out, err = self.run_command(argv)
             except Exception as e:  # noqa: BLE001 - whatever went wrong is the notice
                 code, out, err = 1, "", str(e)
             if code == 0:
-                warned = "; ".join(line.strip() for line in err.splitlines() if line.strip())
+                # what `run` skipped, which it says on stderr and still exits 0
+                warned = "; ".join(x.strip() for x in err.splitlines() if x.strip()) if argv[0] == "run" else ""
                 self.said = (action.done(c, out) + (f" · {warned}" if warned else ""), "ok")
                 self.selected = []
                 if self.reader.factory:

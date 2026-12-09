@@ -1723,7 +1723,9 @@ def cmd_snapshot(a) -> None:
         print(json.dumps(snap, indent=2))
 
 
-FACTORY_PART_TIMEOUT = 30  # seconds for each CLI call the factory view makes: the tracker, gh
+FACTORY_PART_TIMEOUT = 30
+# What `tickets --all` and `stack plan` exit with when there is simply nothing: an empty part, not an error.
+FACTORY_EMPTY = {"The board has no tickets.": [], "No ready tickets to ship.": {"stacks": []}}  # seconds for each CLI call the factory view makes: the tracker, gh
 
 
 def cmd_factory(a) -> None:
@@ -1743,6 +1745,8 @@ def cmd_factory(a) -> None:
             return None, f"`{' '.join(argv)}`: {e}"
         if done.returncode != 0:
             said = (done.stderr or done.stdout).strip()
+            if said in FACTORY_EMPTY:
+                return FACTORY_EMPTY[said], None
             if said.startswith("Traceback"):  # a crash: its last line says what went wrong
                 said = said.splitlines()[-1].strip()
             return None, f"`{' '.join(argv)}`: {said or 'failed'}"
