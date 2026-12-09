@@ -59,6 +59,13 @@ in `scripts/web/` (HTML, CSS and plain JavaScript, no build step, nothing loaded
 The page draws any screen generically, so new screens are built in `screens.py`, not in the page.
 Keep the wording in `screens.py` in step with `panel/hooks/views.tsx`.
 
+`scripts/tui.py` is `supersprint.py tui`, the second generic renderer: it draws the same screens in a
+terminal with Textual and knows nothing but the screen's shape, so it, too, needs no change for a new
+screen. It is the only script that may import a package (Textual and Rich, and only inside
+`make_app`, when `tui` runs); `tests/test_packaging.py` checks that. Its drop rule, key names and
+worker run in the usual tests; its Textual pilot test is skipped without Textual, so run it with
+`uv run --with textual python3 -m unittest tests.test_tui`.
+
 AI-assisted contributions are fine. You are responsible for what you submit: read it, test it,
 and be ready to explain it.
 
