@@ -252,6 +252,38 @@ class ActTest(Base):
         self.assertTrue(err.strip())
 
 
+class FactoryTest(Base):
+    """The Board, Runs and Ship read `supersprint.py factory` through the command runner, once for every
+    tab of the server."""
+
+    VIEW = {"board": [{"id": "900", "ref": "#900", "name": "Ready one", "column": "Ready", "reason": ""}],
+            "runs": [], "ship": [], "at": 0, "errors": {}}
+
+    def test_every_tab_shares_one_read_of_the_factory(self):
+        calls: list[list[str]] = []
+
+        def cli(argv):
+            calls.append(list(argv))
+            return 0, json.dumps(self.VIEW), ""
+
+        server = dashboard.make_server(self.state, 0, clock=lambda: self.now, run_command=cli)
+        self.addCleanup(server.server_close)
+        one, two = server.session_factory(), server.session_factory()
+        one.press("1")
+        one.reader.factory.wait(TIMEOUT)
+        self.assertIs(one.reader.factory, two.reader.factory)
+        self.assertEqual([s["title"] for s in two.press("1")["sections"]], ["Ready · 1"])
+        self.assertEqual(calls, [["factory"]])
+
+    def test_a_failed_factory_command_says_why(self):
+        source = dashboard.factory_source(lambda argv: (1, "", "No tracker is configured.\n"))
+        with self.assertRaisesRegex(RuntimeError, "No tracker is configured."):
+            source()
+        source = dashboard.factory_source(lambda argv: (0, "not json", ""))
+        with self.assertRaisesRegex(RuntimeError, "did not answer JSON"):
+            source()
+
+
 class RecordTest(Base):
     def config(self) -> str:
         return str(self.state / "config.json")

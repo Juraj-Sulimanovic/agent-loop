@@ -41,6 +41,7 @@ Commands:
     stop [RUN] [--ticket ID]        stop a run, or one ticket's chain. The runner ends those agents
                                     and the run stays resumable (`run --resume`)
     status [RUN] [--json]           where a run is (default: the latest)
+    factory [--json]                the board, past runs and the ship list as JSON
     serve [--port N] [--no-open] [--detach] [--stop]
                                     the live dashboard in the browser, served from this machine only;
                                     a second serve opens the one running; --stop ends it
@@ -1722,6 +1723,50 @@ def cmd_snapshot(a) -> None:
         print(json.dumps(snap, indent=2))
 
 
+FACTORY_PART_TIMEOUT = 30  # seconds for each CLI call the factory view makes: the tracker, gh
+
+
+def cmd_factory(a) -> None:
+    """The factory view as JSON (runmodel.factory): the board, past runs and the ship list. The board
+    and the ship list come from this CLI's own `tickets --all`, `handoffs` and `stack plan`, run side
+    by side; one that fails or takes too long leaves its part empty and is named in `errors`."""
+    import runmodel
+    from concurrent.futures import ThreadPoolExecutor
+    p = require_project(a.config)
+    base = [sys.executable, str(Path(__file__).resolve()), "--config", str(p.dir / "config.json")]
+
+    def part(argv: list[str]):
+        try:
+            done = subprocess.run([*base, *argv], cwd=p.root, capture_output=True, text=True,
+                                  timeout=FACTORY_PART_TIMEOUT, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return None, f"`{' '.join(argv)}`: {e}"
+        if done.returncode != 0:
+            said = (done.stderr or done.stdout).strip()
+            if said.startswith("Traceback"):  # a crash: its last line says what went wrong
+                said = said.splitlines()[-1].strip()
+            return None, f"`{' '.join(argv)}`: {said or 'failed'}"
+        try:
+            return json.loads(done.stdout), None
+        except ValueError:
+            return None, f"`{' '.join(argv)}`: not JSON"
+
+    with ThreadPoolExecutor(3) as pool:
+        tickets, notes, stack = pool.map(part, (["tickets", "--all"], ["handoffs"], ["stack", "plan"]))
+    now = runmodel.clock()
+    d = runs_dir(p)
+    snaps = []
+    for run_id in runmodel.runs(d):
+        snap = runmodel.read(d / run_id, now)
+        if snap is not None:
+            snaps.append({**snap, "runId": run_id})  # the folder's name: what a location opens
+    out = runmodel.factory(tickets[0] if isinstance(tickets[0], list) else None,
+                           notes[0] if isinstance(notes[0], list) else None,
+                           stack[0] if isinstance(stack[0], dict) else None, snaps, now)
+    out["errors"] = [e for _, e in (tickets, notes, stack) if e]
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+
+
 def cmd_detail(a) -> None:
     """The detail of a ticket of a run, or of one of its agents, as JSON (runmodel.Detailer): what
     the drill-down shows. The names only select among the run's tickets and files."""
@@ -1933,6 +1978,9 @@ def main(argv: list[str] | None = None) -> None:
     x.add_argument("run"); x.add_argument("ticket"); x.add_argument("agent", nargs="?")
     x.add_argument("--json", action="store_true", help="the default; accepted for symmetry with status")
     x.set_defaults(fn=cmd_detail)
+    x = sub.add_parser("factory", help="the board, past runs and the ship list as JSON")
+    x.add_argument("--json", action="store_true", help="the default; accepted for symmetry with status")
+    x.set_defaults(fn=cmd_factory)
     x = sub.add_parser("serve", help="the live dashboard in the browser, on this machine only")
     x.add_argument("--port", type=int, help="this port, or fail (default: the usual one, else any free one)")
     x.add_argument("--no-open", action="store_true", help="print the address, don't open the browser")

@@ -11,6 +11,7 @@ import json
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -19,8 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.stdin = io.StringIO("")
 import runcase  # noqa: E402
+import runmodel  # noqa: E402
 import screens  # noqa: E402
-from runcase import fixture, ms, stream_log  # noqa: E402
+from runcase import NOTES, STACK, TICKETS, fixture, ms, stream_log  # noqa: E402
 from screens import text_of  # noqa: E402
 
 RUN = runcase.RUN_ID
@@ -73,9 +75,23 @@ class Base(unittest.TestCase):
         else:
             self.run_dir = runcase.materialize(case, self.root)
         self.clock = Clock(ms(case["now"]))
-        reader = screens.RunReader(self.state, alive=lambda pid: self.alive, git=runcase.fake_git)
+        self.reads = 0
+        self.board_answer: Exception | threading.Event | dict | None = None
+        self.feed = screens.FactoryFeed(self.read_board, self.clock, background=False)
+        self.reader = screens.RunReader(self.state, alive=lambda pid: self.alive, git=runcase.fake_git, factory=self.feed)
         self.cli = Recorder()
-        return screens.Session(self.state, self.clock, run_command=self.cli, reader=reader)
+        return screens.Session(self.state, self.clock, run_command=self.cli, reader=self.reader)
+
+    def read_board(self) -> dict:
+        """The factory view from the panel's board test's CLI output, as `supersprint.py factory` builds it."""
+        self.reads += 1
+        if isinstance(self.board_answer, Exception):
+            raise self.board_answer
+        if isinstance(self.board_answer, threading.Event):
+            self.board_answer.wait(5)
+        snaps = [self.reader.snapshot(r, self.clock()) for r in self.reader.runs()]
+        view = runmodel.factory(TICKETS, NOTES, STACK, [s for s in snaps if s], self.clock())
+        return {**view, **self.board_answer} if isinstance(self.board_answer, dict) else view
 
     @staticmethod
     def move_to(s: screens.Session, key: str) -> dict:
@@ -229,7 +245,8 @@ class EmptyAndDamagedTest(Base):
         self.assertEqual(sc["title"], "supersprint")
         self.assertEqual(text_of(sc["sections"][0]["rows"][0]["cells"]), screens.EMPTY_TEXT)
         self.assertIn("supersprint.py run --detach", screens.EMPTY_TEXT)
-        self.assertEqual((sc["focus"], sc["keys"]), (None, []))
+        self.assertIsNone(sc["focus"])
+        self.assertEqual([k["press"] for k in sc["keys"]], ["1", "2", "3", "4", "?"])  # only the other screens
         self.assertEqual(s.press("j")["focus"], None)
 
     def test_a_run_that_starts_while_open_shows(self):
@@ -444,11 +461,11 @@ class LocationTest(DrillBase):
         sc = s.screen()
         self.assertEqual(sc["location"], TICKET)
         self.assertIn("#824 Show runs", sc["title"])
-        self.assertEqual(sc["trail"], [f"run/{RUN}", TICKET])  # now a past run: back leads to it
+        self.assertEqual(sc["trail"], ["runs", f"run/{RUN}", TICKET])  # now a past run: back leads to it
         sc = s.press("Escape")
         self.assertEqual((sc["title"], sc["location"]), (f"run {RUN}", f"run/{RUN}"))
         sc = s.press("Escape")
-        self.assertEqual((sc["title"], sc["location"]), ("run 20261027-120000", ""))  # and then to the newest
+        self.assertEqual((sc["title"], sc["location"]), ("runs", "runs"))  # and then to Runs, as in the panel
 
     def test_a_past_run_s_ticket_leads_back_to_that_run_after_a_reload(self):
         s = self.session()
@@ -458,7 +475,7 @@ class LocationTest(DrillBase):
                                                          "tickets": {}}), self.clock.now + 1000)
         self.clock.tick(5000)
         s.goto(TICKET)
-        self.assertEqual(s.screen()["trail"], [f"run/{RUN}", TICKET])
+        self.assertEqual(s.screen()["trail"], ["runs", f"run/{RUN}", TICKET])
         self.assertEqual(s.press("Escape")["location"], f"run/{RUN}")
 
 
@@ -711,23 +728,26 @@ class ActionTest(ActBase):
 class HelpTest(ActBase):
     """The keys on offer and the help overlay are built from the action table."""
 
-    CASES = {  # where each action applies: a case, whether its runner is alive, the row to focus
-        "stop-run": (fixture, True, None),
-        "stop-ticket": (fixture, True, "t:824"),
-        "resume": (lambda: runcase.load_case("stopped"), False, None),
-        "build": (lambda: finished(plan_only), True, None),
-        "retry-handoff": (finished, True, "t:824"),
-        "mark-ready": (finished, True, "t:824"),
+    CASES = {  # where each action applies: a case, whether its runner is alive, the screen, the row to focus
+        "stop-run": (fixture, True, "3", None),
+        "stop-ticket": (fixture, True, "3", "t:824"),
+        "resume": (lambda: runcase.load_case("stopped"), False, "3", None),
+        "build": (lambda: finished(plan_only), True, "3", None),
+        "retry-handoff": (finished, True, "3", "t:824"),
+        "mark-ready": (finished, True, "3", "t:824"),
+        "start": (fixture, True, "1", "b:900"),
+        "plan": (fixture, True, "1", "b:900"),
     }
-    NAV = {"j", "k", "Enter", "Escape", "/", "?"}
+    NAV = {"j", "k", "Enter", "Escape", "/", "?", "v", "1", "2", "3", "4"}
 
     def test_every_action_is_offered_with_its_key_where_it_applies_and_nothing_else_is(self):
         self.assertEqual(set(self.CASES), {a.id for a in screens.ACTIONS})
         keys = {a.key for a in screens.ACTIONS}
         for a in screens.ACTIONS:
-            case, alive, focus = self.CASES[a.id]
+            case, alive, place, focus = self.CASES[a.id]
             self.alive = alive
             s = self.session(case())
+            s.press(place)
             if focus:
                 self.move_to(s, focus)
             sc = s.press("?")
@@ -742,7 +762,7 @@ class HelpTest(ActBase):
         s = self.session()
         sc = s.press("?")
         self.assertEqual(sc["help"]["title"], "Keys · run")
-        self.assertEqual([r["key"] for r in sc["help"]["rows"]], ["j ↓", "k ↑", "enter", "/", "x", "?"])
+        self.assertEqual([r["key"] for r in sc["help"]["rows"]], ["j ↓", "k ↑", "enter", "/", "1", "2", "3", "4", "x", "?"])
         self.assertEqual(sc["help"]["rows"][-1]["label"], "hide keys")
         self.assertIsNone(s.press("?")["help"])
         s.press("j")
@@ -755,13 +775,15 @@ class HelpTest(ActBase):
     def test_the_keys_on_offer_follow_the_screen(self):
         s = self.stopped()
         bar = lambda sc: [(k["key"], k["label"]) for k in sc["keys"]]  # noqa: E731
+        places = [("1", "board"), ("2", "runs"), ("3", "run"), ("4", "ship")]
         self.assertEqual(bar(s.screen()), [("j ↓", "next"), ("k ↑", "previous"), ("enter", "open ticket or agent"),
-                                           ("/", "filter tickets"), ("r", "resume"), ("?", "keys")])
+                                           ("/", "filter tickets"), *places, ("r", "resume"), ("?", "keys")])
         s.press("j")
         self.assertEqual(bar(s.press("Enter")), [("j ↓", "next"), ("k ↑", "previous"), ("enter", "open agent"),
-                                                  ("esc h", "back"), ("r", "resume"), ("?", "keys")])
+                                                  ("esc h", "back"), *places, ("r", "resume"), ("?", "keys")])
         s.goto(f"{TICKET}/agent/review-spec")
-        self.assertEqual(bar(s.screen()), [("esc h", "back"), ("r", "resume"), ("?", "keys")])
+        self.assertEqual(bar(s.screen()), [("esc h", "back"), *places, ("r", "resume"), ("?", "keys")])
+        self.assertEqual(bar(s.press("1"))[:4], [("j ↓", "next"), ("k ↑", "previous"), ("enter", "select"), ("v", "select")])
 
 
 class FilterTest(ActBase):
@@ -832,6 +854,220 @@ class ClickTest(ActBase):
         before = s.screen()
         self.assertEqual(s.click("t:824:strip"), before)
         self.assertEqual(s.click("nope"), before)
+        self.assertEqual(self.cli.calls, [])
+
+
+# --- the factory: Board, Runs and Ship, on keys 1-4 with the Run screen -------------------------------
+
+class FactoryBase(ActBase):
+    @staticmethod
+    def titles(sc: dict) -> list[str]:
+        return [sec["title"] for sec in sc["sections"]]
+
+    def texts(self, sc: dict, section: str) -> list[str]:
+        return [text_of(r["cells"]) for r in self.rows(sc, section)]
+
+
+class PlacesTest(FactoryBase):
+    def test_1_to_4_switch_between_board_runs_run_and_ship(self):
+        s = self.session()
+        self.assertEqual([k["key"] for k in s.screen()["keys"] if k["press"] in "1234"], ["1", "2", "3", "4"])
+        self.assertEqual([(k["label"]) for k in s.screen()["keys"] if k["press"] in "1234"], ["board", "runs", "run", "ship"])
+        for key, title, at in (("1", "board", "board"), ("2", "runs", "runs"), ("4", "ship", "ship"), ("3", f"run {RUN}", "")):
+            sc = s.press(key)
+            self.assertEqual((sc["title"], sc["location"], sc["trail"]), (title, at, [at]))
+        for at in ("board", "runs", "ship"):
+            self.assertEqual(s.goto(at)["location"], at)  # a reload lands on it
+
+    def test_each_screen_keeps_its_own_focus(self):
+        s = self.session()
+        s.press("j")
+        s.press("1")
+        self.assertIsNone(s.screen()["focus"])
+        s.press("j")
+        self.assertEqual(s.screen()["focus"], "b:900")
+        self.assertEqual(s.press("3")["focus"], "t:824")
+        self.assertEqual(s.press("1")["focus"], "b:900")
+
+    def test_a_project_without_a_run_still_has_the_board(self):
+        s = self.session(empty=True)
+        self.assertEqual([k["press"] for k in s.screen()["keys"]], ["1", "2", "3", "4", "?"])
+        s.press("1")
+        self.assertEqual(self.texts(s.screen(), "col-ready"), ["  #900 Ready one"])
+        s.press("j")
+        s.press("g")
+        s.press("g")
+        self.assertEqual(self.cli.calls, [["run", "900", "--detach"]])
+
+
+class BoardTest(FactoryBase):
+    def test_the_board_by_column_with_blockers_named(self):
+        sc = self.session().press("1")
+        self.assertEqual(self.titles(sc), ["Ready · 1", "Blocked · 1", "In a run · 2", "Needs you · 1", "Ready to ship · 1"])
+        self.assertEqual(self.texts(sc, "col-blocked"), ["  #901 Blocked one · waiting on #900"])
+        self.assertEqual(self.texts(sc, "col-in-a-run"), ["  #824 Show runs without reading their payload",
+                                                          "  #827 Archive runs · waits for #824"])
+        self.assertEqual(sc["header"], [[{"text": "read 0s ago", "tone": "dim"}]])
+
+    def test_the_board_is_read_on_a_slow_cadence_and_only_while_a_factory_screen_shows(self):
+        s = self.session()
+        self.clock.tick(60_000)
+        s.refresh()
+        self.assertEqual(self.reads, 0)  # the run screen never reads the board
+        s.press("1")
+        self.clock.tick(5000)
+        s.refresh()
+        self.assertEqual((self.reads, s.screen()["header"][0][0]["text"]), (1, "read 5s ago"))
+        self.clock.tick(screens.FACTORY_EVERY_MS)
+        s.refresh()
+        self.assertEqual((self.reads, s.screen()["header"][0][0]["text"]), (2, "read 0s ago"))
+
+    def test_select_tickets_and_start_a_sprint_after_a_second_press(self):
+        s = self.session()
+        s.press("1")
+        s.press("j")
+        s.press("Enter")  # selects #900
+        sc = s.click("b:901")  # and #901
+        self.assertEqual(self.texts(sc, "col-ready")[0], "● #900 Ready one")
+        self.assertEqual(self.texts(sc, "col-blocked")[0], "● #901 Blocked one · waiting on #900")
+        self.assertEqual(s.press("g")["notice"], "press g again to start #900 #901")
+        self.assertEqual(self.cli.calls, [])
+        reads = self.reads
+        sc = s.press("g")
+        self.assertEqual(self.cli.calls, [["run", "900", "901", "--detach"]])
+        self.assertEqual((sc["notice"], sc["noticeTone"]), ("Starting #900 #901", "ok"))
+        self.assertEqual(self.texts(sc, "col-ready")[0], "  #900 Ready one")  # the selection is spent
+        self.assertEqual(self.reads, reads + 1)  # and the board is read again at once
+
+    def test_plan_only_and_the_focused_ticket_when_none_is_selected(self):
+        s = self.session()
+        s.press("1")
+        self.assertNotIn("p", [k["press"] for k in s.screen()["keys"]])  # nothing chosen yet
+        s.press("j")
+        self.assertEqual(s.press("p")["notice"], "press p again to plan #900 without building")
+        s.press("p")
+        self.assertEqual(self.cli.calls, [["run", "900", "--plan", "--detach"]])
+
+    def test_a_start_question_holds_only_for_the_tickets_it_named(self):
+        s = self.session()
+        s.press("1")
+        s.press("j")
+        s.press("g")
+        s.press("v")  # #900 selected: still the same tickets? the question named them, so it is dropped
+        self.assertEqual((s.screen()["pending"], s.screen()["notice"]), (None, ""))
+        s.press("g")
+        s.press("j")
+        self.assertIsNone(s.screen()["pending"])
+        self.assertEqual(self.cli.calls, [])
+
+    def test_what_the_run_command_skipped_shows_with_its_result(self):
+        s = self.session()
+        self.cli.answers["run 901 --detach"] = (1, "", "Nothing to run.\n")
+        self.cli.answers["run 900 901 --detach"] = (0, '{"run": "x"}\n', "skipped #901: blocked by #900\n")
+        s.press("1")
+        self.move_to(s, "b:901")
+        s.press("g")
+        self.assertEqual(s.press("g")["notice"], "Nothing to run.")
+        s.press("v")
+        s.press("k")
+        s.press("v")
+        s.press("g")
+        self.assertEqual(s.press("g")["notice"], "Starting #900 #901 · skipped #901: blocked by #900")
+
+    def test_a_failed_read_keeps_the_last_board_and_says_so(self):
+        s = self.session()
+        s.press("1")
+        self.board_answer = RuntimeError("the tracker timed out")
+        self.clock.tick(screens.FACTORY_EVERY_MS)
+        s.refresh()
+        self.assertEqual(self.texts(s.screen(), "col-ready"), ["  #900 Ready one"])
+        self.assertEqual(s.screen()["header"][0], [{"text": "read 10s ago", "tone": "dim"},
+                                                   {"text": " · the last read failed: the tracker timed out", "tone": "warning"}])
+
+    def test_what_the_factory_could_not_read_shows_above_the_board(self):
+        s = self.session()
+        self.board_answer = {"errors": ["`tickets --all`: Board unavailable: No tickets file\ngit: not a repository"]}
+        sc = s.press("1")
+        self.assertEqual(sc["header"][1], [{"text": "`tickets --all`: Board unavailable: No tickets file", "tone": "warning"}])
+
+    def test_a_board_never_read_says_why(self):
+        s = self.session()
+        self.board_answer = RuntimeError("no tracker configured")
+        sc = s.press("1")
+        self.assertEqual(text_of(sc["sections"][0]["rows"][0]["cells"]), "The board can't be read: no tracker configured")
+
+    def test_a_slow_tracker_does_not_slow_the_run_screen(self):
+        s = self.session()
+        self.feed.background = True
+        self.board_answer = gate = threading.Event()
+        sc = s.press("1")
+        self.assertEqual(text_of(sc["sections"][0]["rows"][0]["cells"]), "Reading the board…")
+        self.assertTrue(sc["live"])  # a renderer looks again soon, so the board shows as soon as it is read
+        started = time.monotonic()
+        sc = s.press("3")
+        self.clock.tick()
+        s.refresh()
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(s.screen()["title"], f"run {RUN}")
+        gate.set()
+        self.feed.wait(5)
+        sc = s.press("1")
+        self.assertIn("Ready · 1", self.titles(sc))
+        self.assertFalse(sc["live"])
+
+    def test_the_filter_finds_a_ticket_on_the_board(self):
+        s = self.session()
+        s.press("1")
+        s.press("/")
+        sc = s.set_filter("blocked", done=True)
+        self.assertEqual(self.titles(sc), ["Blocked · 1"])
+        sc = s.set_filter("zzz", done=True)
+        self.assertEqual(text_of(sc["sections"][0]["rows"][0]["cells"]), "No ticket matches “zzz”. Esc clears the filter.")
+        self.assertEqual(s.press("Escape")["filter"], "")
+
+
+class RunsTest(FactoryBase):
+    def test_runs_lists_the_runs_and_opens_one_in_the_run_screen(self):
+        s = self.session(finished())
+        sc = s.press("2")
+        self.assertEqual(self.titles(sc), ["Runs · 1"])
+        line = self.texts(sc, "runs")[0]
+        self.assertTrue(line.startswith(f"{RUN} finished · "), line)
+        self.assertIn(" · 4 tickets · 1 ready · 1 need you", line)
+        s.press("j")
+        sc = s.press("Enter")
+        self.assertEqual((sc["title"], sc["location"], sc["trail"]), (f"run {RUN}", f"run/{RUN}", ["runs", f"run/{RUN}"]))
+        sc = s.press("Escape")  # back to the runs, as in the panel
+        self.assertEqual((sc["location"], sc["focus"]), ("runs", f"r:{RUN}"))
+        s.press("Enter")
+        self.assertEqual(s.press("3")["location"], "")  # the run screen shows the newest again
+
+    def test_a_reload_on_a_past_run_leads_back_to_the_runs(self):
+        s = self.session()
+        sc = s.goto(f"run/{RUN}")
+        self.assertEqual(sc["trail"], ["runs", f"run/{RUN}"])
+        self.assertEqual(s.press("Escape")["focus"], f"r:{RUN}")
+
+
+class ShipTest(FactoryBase):
+    def test_ship_lists_the_ready_and_shipped_tickets(self):
+        sc = self.session().press("4")
+        self.assertEqual(self.titles(sc), ["To ship, ask your agent", "Ready to ship · 1", "Shipped · 1"])
+        self.assertEqual(self.texts(sc, "ready"), ["  #825 Filter runs · 1 of 1 · high risk · filter the runs list"])
+        [shipped] = self.rows(sc, "shipped")
+        self.assertEqual(text_of(shipped["cells"]), "#830 Old one · https://github.com/acme/repo/pull/12")
+        self.assertEqual(shipped["link"], {"href": "https://github.com/acme/repo/pull/12"})
+
+    def test_the_request_to_give_the_agent_follows_the_selection_and_runs_nothing(self):
+        s = self.session()
+        sc = s.press("4")
+        [request] = self.rows(sc, "request")
+        self.assertEqual((text_of(request["cells"]), request["link"]), ("ship #825", {"copy": "ship #825"}))
+        s.press("j")
+        sc = s.press("Enter")
+        self.assertEqual(self.texts(sc, "ready")[0][:2], "● ")
+        self.assertEqual(text_of(self.rows(sc, "request")[0]["cells"]), "ship #825")
+        self.assertEqual({k["press"] for k in sc["keys"]} & {a.key for a in screens.ACTIONS}, set())
         self.assertEqual(self.cli.calls, [])
 
 

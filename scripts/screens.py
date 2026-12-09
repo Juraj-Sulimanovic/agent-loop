@@ -2,12 +2,15 @@
 
 A `Session` is one window's view of a project's state folder: the web dashboard keeps one per
 browser tab, the terminal UI one per terminal. It returns the current screen, takes key presses,
-clicks, the filter's text and locations, and refreshes. Enter (or a click) opens the focused ticket
-or agent, Esc undoes one layer at a time, and what is open is read again on every refresh while it
-shows. An action's key asks first and runs on its second press; the actions, and with them the keys
-on offer and the help, come from one table (`ACTIONS`). It draws nothing, and it never reads files
-or runs processes itself: runs come from its reader (`RunReader`, over `runmodel`), the time from
-its clock, and actions go through its command runner. Tests replace any of the three.
+clicks, the filter's text and locations, and refreshes. As in the panel, 1-4 show the Board, Runs,
+the Run screen (the newest run) and Ship. Enter (or a click) opens the focused ticket, agent or run,
+or selects a ticket on the Board and Ship; Esc undoes one layer at a time, and what is open is read
+again on every refresh while it shows. An action's key asks first and runs on its second press; the
+actions, and with them the keys on offer and the help, come from one table (`ACTIONS`). It draws
+nothing, and it never reads files or runs processes itself: runs come from its reader (`RunReader`,
+over `runmodel`; the Board and Ship from the reader's `FactoryFeed`, read slowly and in the
+background), the time from its clock, and actions go through its command runner. Tests replace any
+of them.
 
 A screen is JSON-able data:
 
@@ -31,7 +34,8 @@ back leads through, the shown one last.
 A `key` is one the person can press here: how it is written, what it does, and `press`, the key a
 click on it sends, so a click and a key press reach the same place. `notice` is the question of an
 action waiting for its second press (tone warning), else the last action's result (ok, or error),
-else a note that the run can't be read right now. `filtering` says the filter field is open.
+else a note that the run can't be read right now. `filtering` says the filter field is open. The
+locations of the factory screens are `board`, `runs` and `ship`; a past run's trail starts at `runs`.
 
 Tones are a fixed set: accent, ok, warning, error, dim. `drop` says what a narrow view leaves out
 first: 1 cost, 2 tokens, 3 the context bar, 4 the model; a cell without it always shows. A cell
@@ -46,6 +50,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import threading
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -58,6 +63,7 @@ from runmodel import js_round, short  # noqa: E402
 
 SHAPE = "screen-2"
 RUNS_EVERY_MS = 3000  # how often a session looks for a newer run
+FACTORY_EVERY_MS = 10_000  # how often the board, past runs and ship list are read: slow, the tracker is
 
 # What a narrow view drops, first to last.
 DROP_COST, DROP_TOKENS, DROP_CONTEXT, DROP_MODEL = 1, 2, 3, 4
@@ -287,18 +293,22 @@ def ticket_row(t: dict, s: dict) -> dict:
     return row(ticket_key(t["id"]), cells, children, focusable=True)
 
 
-def matches(t: dict, query: str) -> bool:
+def matches(query: str, *texts: str) -> bool:
     """Whether the filter lets a ticket through: by id, ref or name, case ignored."""
     q = query.strip().lower()
-    return not q or q in t["id"].lower() or q in t["ref"].lower() or q in t["name"].lower()
+    return not q or any(q in x.lower() for x in texts)
+
+
+def no_match(query: str) -> dict:
+    return row("none", [cell(f"No ticket matches “{query}”. Esc clears the filter.", "dim")])
 
 
 def tickets_section(s: dict, query: str) -> dict:
-    shown = [t for t in s["tickets"] if matches(t, query)]
+    shown = [t for t in s["tickets"] if matches(query, t["id"], t["ref"], t["name"])]
     rows = [ticket_row(t, s) for t in shown]
     if not query:
         return {"key": "tickets", "title": f"Tickets · {len(s['tickets'])}", "rows": rows}
-    rows = rows or [row("none", [cell(f"No ticket matches “{query}”. Esc clears the filter.", "dim")])]
+    rows = rows or [no_match(query)]
     return {"key": "tickets", "title": f"Tickets · {len(shown)} of {len(s['tickets'])} matching “{query}”", "rows": rows}
 
 
@@ -341,6 +351,136 @@ def focusable(rows: list[dict]) -> list[str]:
             out.append(r["key"])
         out += focusable(r["children"])
     return out
+
+
+# --- the factory screens: Board, Runs and Ship -------------------------------------------------------
+#
+# Their rows are keyed b:<id> (a board card), r:<run> (a run) and s:<id> (a ticket ready to ship). The
+# board and the ship list come from the factory view (`runmodel.factory`, through a FactoryFeed); the
+# runs from the runs' snapshots.
+
+OUTCOME_TONE = {"running": "accent", "stopped": "error", "finished": "ok"}
+
+
+def mark(selected: bool) -> dict:
+    return cell("● ", "accent") if selected else cell("  ")
+
+
+def board_screen(f: dict, selected: list[str], query: str) -> dict:
+    cards = [c for c in f["board"] if matches(query, c["id"], c["ref"], c["name"])]
+    sections = []
+    for column in runmodel.COLUMNS:
+        here = [c for c in cards if c["column"] == column]
+        if here:
+            sections.append({"key": "col-" + column.lower().replace(" ", "-"), "title": f"{column} · {len(here)}", "rows": [
+                row(f"b:{c['id']}", [mark(c["id"] in selected), cell(c["ref"], bold=True), cell(f" {c['name']}"),
+                                     *([cell(f" · {c['reason']}", "dim")] if c["reason"] else [])], focusable=True)
+                for c in here]})
+    if not sections:
+        sections = [{"key": "board", "title": "", "rows": [no_match(query) if query else row("none", [cell("The board is empty.", "dim")])]}]
+    return screen("board", [], sections)
+
+
+def runs_screen(runs: list[dict]) -> dict:
+    rows = []
+    for r in runs:
+        counts = f" · {short(r['durationMs'])} · {r['tickets']} tickets · {r['ready']} ready"
+        counts += f" · {r['needsYou']} need you" if r["needsYou"] else ""
+        rows.append(row(f"r:{r['id']}", [cell(r["id"], bold=True), cell(f" {r['outcome']}", OUTCOME_TONE.get(r["outcome"])),
+                                          cell(counts, "dim"),
+                                          *([cell(f" · {cost(r['costUsd'])}", "dim", drop=1)] if r["costUsd"] is not None else [])],
+                        focusable=True))
+    return screen("runs", [], [{"key": "runs", "title": f"Runs · {len(runs)}", "rows": rows or [row("none", [cell("No runs yet.", "dim")])]}])
+
+
+def ship_request(f: dict, selected: list[str]) -> str:
+    """The request to give the agent, as the panel hands it to Claude: the chosen tickets, else every
+    ready one."""
+    ready = [t for t in f["ship"] if t["status"] == "ready"]
+    chosen = [t for t in ready if t["id"] in selected] or ready
+    return "ship " + " ".join(t["ref"] for t in chosen)
+
+
+def ship_screen(f: dict, selected: list[str], query: str) -> dict:
+    ready = [t for t in f["ship"] if t["status"] == "ready"]
+    shown = [t for t in ready if matches(query, t["id"], t["ref"], t["title"])]
+    shipped = [t for t in f["ship"] if t["status"] == "shipped"]
+    sections = []
+    if ready:
+        request = ship_request(f, selected)
+        r = row("request", [cell(request, bold=True)])
+        r["link"] = {"copy": request}
+        sections.append({"key": "request", "title": "To ship, ask your agent", "rows": [r]})
+    rows = [row(f"s:{t['id']}", [mark(t["id"] in selected), cell(t["ref"], bold=True), cell(f" {t['title']}"),
+                                 *([cell(f" · {t['stack']}", "dim")] if t["stack"] else []),
+                                 *([cell(" · high risk", "warning")] if t["risk"] == "high" else []),
+                                 *([cell(f" · {t['commit']}", "dim")] if t["commit"] else [])], focusable=True)
+            for t in shown]
+    empty = no_match(query) if query and ready else row("none", [cell("Nothing is ready to ship.", "dim")])
+    sections.append({"key": "ready", "title": f"Ready to ship · {len(shown)}", "rows": rows or [empty]})
+    if shipped:
+        done = []
+        for t in shipped:
+            r = row(f"x:{t['id']}", [cell(f"{t['ref']} {t['title']}" + (f" · {t['pr']}" if t["pr"] else ""), "dim")])
+            if web_url(t["pr"]):
+                r["link"] = {"href": web_url(t["pr"])}
+            done.append(r)
+        sections.append({"key": "shipped", "title": f"Shipped · {len(shipped)}", "rows": done})
+    return screen("ship", [], sections)
+
+
+class FactoryFeed:
+    """The factory view, read through `source` on a slow cadence (FACTORY_EVERY_MS) and shared by every
+    session of a dashboard. A read runs in the background, one at a time, so a slow tracker never
+    holds up a screen; a failed read keeps the last good view and says why. `source` is what reads
+    it (the dashboard runs `supersprint.py factory`); tests pass `background=False`."""
+
+    def __init__(self, source: Callable[[], dict], clock: Callable[[], int] = runmodel.clock, background: bool = True):
+        self.source = source
+        self.clock = clock
+        self.background = background
+        self.lock = threading.Lock()
+        self.data: dict | None = None
+        self.at: int | None = None  # when the last good read ended
+        self.error = ""  # why the last read failed
+        self.asked_at: int | None = None
+        self.thread: threading.Thread | None = None
+
+    def get(self) -> tuple[dict | None, int | None, str]:
+        """The last good view, when it was read, and why the last read failed; a read starts when one is due."""
+        with self.lock:
+            due = (self.thread is None or not self.thread.is_alive()) and (
+                self.asked_at is None or self.clock() - self.asked_at >= FACTORY_EVERY_MS)
+            if due:
+                self.asked_at = self.clock()
+                self.thread = threading.Thread(target=self._read, daemon=True)
+        if due:
+            if self.background:
+                self.thread.start()
+            else:
+                self._read()
+        with self.lock:
+            return self.data, self.at, self.error
+
+    def stale(self) -> None:
+        """Read again at the next look: something was just started."""
+        with self.lock:
+            self.asked_at = None
+
+    def wait(self, timeout: float) -> None:
+        thread = self.thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout)
+
+    def _read(self) -> None:
+        try:
+            data, error = self.source(), ""
+        except Exception as e:  # noqa: BLE001 - whatever went wrong is shown
+            data, error = None, str(e) or type(e).__name__
+        with self.lock:
+            if isinstance(data, dict):
+                self.data, self.at = data, self.clock()
+            self.error = error
 
 
 # --- where a screen is: its location ----------------------------------------------------------------
@@ -550,10 +690,11 @@ class RunReader:
     so the session can say so, even when the builder still remembers its last good parse."""
 
     def __init__(self, state_dir: Path, alive: Callable[[object], bool] | None = None,
-                 git: Callable[[list[str]], tuple[int, str]] | None = None):
+                 git: Callable[[list[str]], tuple[int, str]] | None = None, factory: FactoryFeed | None = None):
         self.state_dir = Path(state_dir)
         self.runs_dir = self.state_dir / "runs"
         self.alive = alive
+        self.factory = factory  # the board, past runs and ship list; None: this view has none
         self.builder = runmodel.Builder(git)
         self.detailer = runmodel.Detailer(builder=self.builder)
         self._checked: dict[str, tuple[tuple[int, int], bool]] = {}
@@ -619,11 +760,14 @@ RUN_SCREENS = frozenset({"run", "ticket", "agent"})
 
 @dataclass(frozen=True)
 class Context:
-    """What an action reads: the screen shown (run, ticket or agent), its run's snapshot, and the
-    ticket an action on a ticket is for: the open one, else the focused row's."""
+    """What an action reads: the screen shown (run, ticket, agent, board, runs or ship), the shown run's
+    snapshot, the ticket an action on a ticket is for (the open one, else the focused row's), and on
+    the Board the tickets chosen (the selected ones, else the focused card) with their refs."""
     screen: str
-    snap: dict
+    snap: dict | None
     target: dict | None
+    chosen: tuple[str, ...] = ()
+    refs: str = ""
 
 
 @dataclass(frozen=True)
@@ -639,7 +783,9 @@ class Action:
     done: Callable[[Context, str], str]  # the notice after it ran, from its output
 
     def applies(self, c: Context) -> bool:
-        return c.screen in self.screens and (c.target is not None or not self.on_ticket) and self.when(c)
+        if c.screen not in self.screens or (c.screen in RUN_SCREENS and c.snap is None):
+            return False
+        return (c.target is not None or not self.on_ticket) and self.when(c)
 
 
 def _run(c: Context) -> str:
@@ -653,6 +799,8 @@ def _ref(c: Context) -> str:
 def _handoff_failed(t: dict) -> bool:
     return bool(re.search("handoff", t["why"], re.I) and re.search("fail", t["why"], re.I))
 
+
+BOARD = frozenset({"board"})
 
 ACTIONS: tuple[Action, ...] = (
     Action("stop-run", "x", RUN_SCREENS, False,
@@ -691,10 +839,28 @@ ACTIONS: tuple[Action, ...] = (
            confirm=lambda c: f"press m again to mark {_ref(c)} ready",
            argv=lambda c: ["mark", c.target["id"], "ready"],
            done=lambda c, out: out.strip() or "Marked ready"),
+    # the sprint skill's own command: `run <ids> --detach`
+    Action("start", "g", BOARD, False,
+           when=lambda c: bool(c.chosen),
+           label=lambda c: f"start {c.refs}",
+           confirm=lambda c: f"press g again to start {c.refs}",
+           argv=lambda c: ["run", *c.chosen, "--detach"],
+           done=lambda c, out: f"Starting {c.refs}"),
+    Action("plan", "p", BOARD, False,
+           when=lambda c: bool(c.chosen),
+           label=lambda c: f"plan {c.refs}",
+           confirm=lambda c: f"press p again to plan {c.refs} without building",
+           argv=lambda c: ["run", *c.chosen, "--plan", "--detach"],
+           done=lambda c, out: f"Planning {c.refs}"),
 )
 
 
 Runner = Callable[[list[str]], tuple[int, str, str]]  # argv for supersprint.py -> (exit code, stdout, stderr)
+
+PLACES = {"1": "board", "2": "runs", "3": "run", "4": "ship"}  # the panel's keys
+FACTORY_PLACES = ("board", "runs", "ship")
+FILTERED = {"run", "board", "ship"}  # the screens `/` filters
+SELECTED_ROW = {"board": "b:", "ship": "s:"}  # the screens whose rows are selected, by their key's prefix
 
 
 def key_entry(key: str, label: str, press: str) -> dict:
@@ -705,9 +871,9 @@ def key_entry(key: str, label: str, press: str) -> dict:
 # --- the session ---------------------------------------------------------------------------------
 
 class Session:
-    """One window's view: the run it follows, what is open (a stack: a ticket, then one of its
-    agents), the focus on each screen, the filter, the help overlay, and an action waiting for its
-    second press."""
+    """One window's view: the place shown (the Board, Runs, the Run screen or Ship), the run it follows,
+    what is open there (a stack: a ticket, then one of its agents), the focus on each screen, the
+    tickets selected, the filter, the help overlay, and an action waiting for its second press."""
 
     def __init__(self, state_dir: Path, clock: Callable[[], int] = runmodel.clock,
                  run_command: Runner | None = None, reader: RunReader | None = None):
@@ -715,38 +881,46 @@ class Session:
         self.clock = clock
         self.run_command = run_command
         self.reader = reader or RunReader(self.state_dir)
+        self.place = "run"  # board, runs, run or ship
         self.run_id: str | None = None  # the newest run
         self.picked_at: int | None = None
         self.last_good: dict[str, dict] = {}  # by run: its last snapshot that could be read
-        self.view_run: str | None = None  # a run asked for by its location, instead of the newest
+        self.view_run: str | None = None  # a past run opened from Runs or by its location
         self.stack: list[dict] = []  # what is open, the last shown
         self.stack_run: str | None = None  # the run what is open belongs to
         self.focus_by: dict[str, str] = {}
         self.rows: list[str] = []
         self.snap: dict | None = None  # the shown run's snapshot, which the actions read
+        self.cards: dict[str, dict] = {}  # the board's cards by id, for the refs of the chosen tickets
+        self.selected: list[str] = []  # tickets marked on the Board or Ship
         self.filter = ""
         self.filtering = False  # the filter field is open
         self.help = False
-        self.pending: tuple[str, str | None, str] | None = None  # (action, its target ticket, the question)
+        self.pending: tuple[str, str | None, str] | None = None  # (action, what it is aimed at, the question)
         self.said: tuple[str, str] = ("", "ok")  # the last action's result: (notice, tone)
         self.stale = ""  # the shown run can't be read; this is its last good view
         self._screen: dict = {}
         self._json = ""
         self.refresh()
 
+    def _focus_key(self) -> str:
+        return screen_key(self.stack) if self.place == "run" else self.place
+
     @property
     def focus(self) -> str | None:
-        return self.focus_by.get(screen_key(self.stack))
+        return self.focus_by.get(self._focus_key())
 
     @focus.setter
     def focus(self, key: str | None) -> None:
         if key is None:
-            self.focus_by.pop(screen_key(self.stack), None)
+            self.focus_by.pop(self._focus_key(), None)
         else:
-            self.focus_by[screen_key(self.stack)] = key
+            self.focus_by[self._focus_key()] = key
 
     def kind(self) -> str:
-        """The screen shown: run, ticket or agent."""
+        """The screen shown: run, ticket, agent, board, runs or ship."""
+        if self.place != "run":
+            return self.place
         return self.stack[-1]["kind"] if self.stack else "run"
 
     def shown_run(self) -> str | None:
@@ -756,12 +930,14 @@ class Session:
         return self.trail()[-1]
 
     def trail(self) -> list[str]:
-        """The locations from the bottom of the stack to what is shown: where back leads, in order. What
-        is open in a run other than the newest leads back to that run, so a location alone says where
+        """The locations from the bottom of the stack to what is shown: where back leads, in order. A
+        past run leads back to Runs, and what is open in it to that run, so a location alone says where
         back leads, and a reload goes back the same way."""
+        if self.place != "run":
+            return [self.place]
         run = (self.stack_run if self.stack_run != self.run_id else None) if self.stack else self.view_run
-        root = f"run/{quote(run, safe='')}" if run else ""
-        return [root, *(item_location(self.stack_run, item) for item in self.stack)]
+        root = ["runs", f"run/{quote(run, safe='')}"] if run else [""]
+        return [*root, *(item_location(self.stack_run, item) for item in self.stack)]
 
     def screen(self) -> dict:
         return self._screen
@@ -773,12 +949,16 @@ class Session:
             self.picked_at = now
             runs = self.reader.runs()
             self.run_id = runs[-1] if runs else None
-        shown = self.shown_run()
+        shown = self.shown_run() if self.place == "run" else None
         self.last_good = {k: v for k, v in self.last_good.items() if k in (shown, self.run_id)}
         self.stale = ""
         snap = None
         rows: list[str] | None = None
-        if shown is None:
+        if self.place == "runs":
+            base = runs_screen(self._runs(now))
+        elif self.place != "run":
+            base = self._factory(now)
+        elif shown is None:
             base = message_screen("supersprint", EMPTY_TEXT)
         else:
             snap = self.reader.snapshot(shown, now)
@@ -800,9 +980,39 @@ class Session:
         if focus not in self.rows:
             fallback = ticket_key(ticket_of(focus)) if focus and focus.startswith("a:") else None
             self.focus = fallback if fallback in self.rows else None
+        prefix = SELECTED_ROW.get(self.place)
+        self.selected = [i for i in self.selected if prefix and f"{prefix}{i}" in self.rows]
         if self.pending and self._asked() is None:
             self.pending = None  # what it asked about changed: the second press must not run something else
         return self._show(base)
+
+    def _runs(self, now: int) -> list[dict]:
+        """The runs, newest first, as the Runs screen lists them; each by its folder's name."""
+        out = []
+        for run_id in self.reader.runs():
+            snap = self.reader.snapshot(run_id, now)
+            if snap is not None:
+                out.append(runmodel.past_run({**snap, "runId": run_id}))
+        return sorted(out, key=lambda r: r["startedMs"], reverse=True)
+
+    def _factory(self, now: int) -> dict:
+        """The Board or Ship, from the factory feed: its last good read, and when that was."""
+        feed = self.reader.factory
+        data, at, error = feed.get() if feed else (None, None, "this view has no board")
+        if data is None:
+            if error:
+                return message_screen(self.place, f"The board can't be read: {error}")
+            sc = message_screen(self.place, "Reading the board…")
+            sc["live"] = True  # a renderer looks again soon, so the board shows as soon as it is read
+            return sc
+        self.cards = {c["id"]: c for c in data["board"]}
+        sc = board_screen(data, self.selected, self.filter) if self.place == "board" else ship_screen(data, self.selected, self.filter)
+        line = [cell(f"read {short(max(0, now - at))} ago", "dim")]
+        if error:
+            line.append(cell(f" · the last read failed: {error}", "warning"))
+        # what the factory could not read (a tracker that is down, no git): its first line each
+        sc["header"] = [line, *([cell(e.strip().splitlines()[0], "warning")] for e in data.get("errors") or [] if e.strip())]
+        return sc
 
     def _opened(self, s: dict, run_id: str, now: int) -> tuple[dict, list[str]]:
         """The screen of what is open, with the run's tickets beside it."""
@@ -826,9 +1036,16 @@ class Session:
 
     # --- the actions -------------------------------------------------------------------------------
 
-    def _context(self) -> Context | None:
-        if self.snap is None:
-            return None
+    def _context(self) -> Context:
+        if self.place == "board":
+            focused = self.focus[2:] if self.focus and self.focus.startswith("b:") else None
+            order = list(self.cards)  # the board's order, whatever the order they were selected in
+            chosen = tuple(sorted(self.selected, key=lambda i: order.index(i) if i in order else len(order)))
+            chosen = chosen or ((focused,) if focused else ())
+            refs = " ".join(self.cards[i]["ref"] if i in self.cards else f"#{i}" for i in chosen)
+            return Context("board", None, None, chosen, refs)
+        if self.place != "run" or self.snap is None:
+            return Context(self.kind(), None, None)
         tid = self.stack[0]["id"] if self.stack else ticket_of(self.focus)
         target = next((t for t in self.snap["tickets"] if t["id"] == tid), None) if tid else None
         return Context(self.kind(), self.snap, target)
@@ -836,25 +1053,26 @@ class Session:
     def offered(self) -> list[Action]:
         """The actions that apply to what is shown and focused."""
         c = self._context()
-        return [a for a in ACTIONS if c is not None and a.applies(c)]
+        return [a for a in ACTIONS if a.applies(c)]
 
-    def _target_id(self) -> str | None:
-        c = self._context()
-        return c.target["id"] if c and c.target else None
+    @staticmethod
+    def _aim(c: Context) -> str | None:
+        """What an action is aimed at, which its question holds for: the target ticket, or the chosen ones."""
+        return c.target["id"] if c.target else ",".join(c.chosen) or None
 
     def _asked(self) -> Action | None:
         """The pending action, while it still applies to the same target."""
         if not self.pending:
             return None
         action = next((a for a in self.offered() if a.id == self.pending[0]), None)
-        return action if action and self.pending[1] == self._target_id() else None
+        return action if action and self.pending[1] == self._aim(self._context()) else None
 
     def _act(self, action: Action) -> None:
-        """The first press asks; the second runs it. A failed command says why."""
+        """The first press asks; the second runs it. A failed command says why; what a command that
+        worked warned about (a ticket `run` skipped) shows with its result."""
         c = self._context()
-        target = self._target_id()
         if action.confirm and self._asked() is not action:
-            self.pending = (action.id, target, action.confirm(c))
+            self.pending = (action.id, self._aim(c), action.confirm(c))
             self._show(self._screen)
             return
         self.pending = None
@@ -865,8 +1083,15 @@ class Session:
                 code, out, err = self.run_command(action.argv(c))
             except Exception as e:  # noqa: BLE001 - whatever went wrong is the notice
                 code, out, err = 1, "", str(e)
-            self.said = (action.done(c, out), "ok") if code == 0 else ((err or out).strip() or "the command failed", "error")
-        self.picked_at = None  # a resumed or rebuilt run may be a new one
+            if code == 0:
+                warned = "; ".join(line.strip() for line in err.splitlines() if line.strip())
+                self.said = (action.done(c, out) + (f" · {warned}" if warned else ""), "ok")
+                self.selected = []
+                if self.reader.factory:
+                    self.reader.factory.stale()  # a started ticket moves on the board
+            else:
+                self.said = ((err or out).strip() or "the command failed", "error")
+        self.picked_at = None  # a resumed or started run may be a new one
         self.refresh()
 
     # --- keys on offer, and the screen -------------------------------------------------------------
@@ -874,21 +1099,26 @@ class Session:
     def _keys(self) -> list[dict]:
         """The keys that work here, as the panel's `keysFor` lists them: the key bar and the help."""
         kind = self.kind()
+        places = [key_entry(k, place, k) for k, place in PLACES.items()]
+        help_key = key_entry("?", "hide keys" if self.help else "keys", "?")
+        if self.place == "run" and self.snap is None and not self.stack:
+            return [*places, help_key]  # no run yet, or one that can't be read: only the other screens
         keys: list[dict] = []
-        if self.snap is None and not self.stack:
-            return keys  # no run yet, or one that can't be read: nothing to do here
-        if self.rows or (kind == "run" and self.filter):
-            keys += [key_entry("j ↓", "next", "j"), key_entry("k ↑", "previous", "k"),
-                     key_entry("enter", "open ticket or agent" if kind == "run" else "open agent", "Enter")]
-        if kind != "run":
+        if self.rows or (kind in FILTERED and self.filter):
+            opens = {"board": "select", "ship": "select", "runs": "open run", "run": "open ticket or agent"}.get(kind, "open agent")
+            keys += [key_entry("j ↓", "next", "j"), key_entry("k ↑", "previous", "k"), key_entry("enter", opens, "Enter")]
+        if kind in SELECTED_ROW and self.rows:
+            keys.append(key_entry("v", "select", "v"))
+        if kind in ("ticket", "agent"):
             keys.append(key_entry("esc h", "back", "Escape"))
-        if kind == "run" and self.snap is not None:
+        if kind in FILTERED:
             keys.append(key_entry("/", f"filter: {self.filter}" if self.filter else "filter tickets", "/"))
+        keys += places
         c = self._context()
         keys += [key_entry(a.key, a.label(c), a.key) for a in self.offered()]
-        keys.append(key_entry("?", "hide keys" if self.help else "keys", "?"))
-        if kind == "run" and (self.filter or self.view_run):
-            keys.append(key_entry("esc", "clear filter" if self.filter else "back to the newest run", "Escape"))
+        keys.append(help_key)
+        if kind in FILTERED and (self.filter or self.view_run):
+            keys.append(key_entry("esc", "clear filter" if self.filter else "back to runs", "Escape"))
         return keys
 
     def _show(self, base: dict) -> bool:
@@ -913,8 +1143,8 @@ class Session:
     # --- input -------------------------------------------------------------------------------------
 
     def press(self, key: str) -> dict:
-        """A key, as the browser names it (`j`, `ArrowDown`, `Shift+Tab`, `Enter`, `Escape`, `x`); the
-        screen after it. An action's key asks, then runs it; any other key drops the question."""
+        """A key, as the browser names it (`j`, `ArrowDown`, `Shift+Tab`, `Enter`, `Escape`, `x`, `1`);
+        the screen after it. An action's key asks, then runs it; any other key drops the question."""
         if self.filtering:  # its letters are the person's text, which comes through set_filter
             if key in OPEN or key in ESCAPE:
                 self.filtering = False
@@ -934,7 +1164,14 @@ class Session:
             else:
                 self.focus = self.rows[max(0, min(len(self.rows) - 1, at + delta))]
         elif key in OPEN:
-            self._open(self.focus)
+            self._enter(self.focus)
+            return self._screen
+        elif key == "v" and self.place in SELECTED_ROW:
+            self._enter(self.focus)
+            return self._screen
+        elif key in PLACES:
+            self._go(PLACES[key])
+            return self._screen
         elif key in ESCAPE:
             if asked:
                 self.said = ("", "ok")
@@ -944,14 +1181,14 @@ class Session:
             self._back()
         elif key == "?":
             self.help = not self.help
-        elif key == "/" and self.kind() == "run" and self.snap is not None:
+        elif key == "/" and self.kind() in FILTERED and (self.place != "run" or self.snap is not None):
             self.filtering, self.help = True, False
         self._show(self._screen)
         return self._screen
 
     def _escape(self) -> None:
         """Escape, one layer at a time, as in the panel: the question (in `press`), the help, the
-        screen, the filter, then back from a past run. It also clears the last action's notice."""
+        screen, the filter, then back from a past run to Runs. It also clears the last action's notice."""
         self.said = ("", "ok")
         if self.help:
             self.help = False
@@ -963,28 +1200,34 @@ class Session:
             self._back()
 
     def set_filter(self, text: str, done: bool) -> dict:
-        """The filter's text as it is typed (`done`: the field closes); it applies to the run screen."""
-        self.filter, self.filtering = text.strip(), not done and self.kind() == "run"
+        """The filter's text as it is typed (`done`: the field closes)."""
+        self.filter, self.filtering = text.strip(), not done and self.kind() in FILTERED
         self.pending = None
         self.refresh()
         return self._screen
 
     def click(self, key: str) -> dict:
-        """A click on a row: it takes the focus and opens, as Enter would."""
+        """A click on a row: it takes the focus and acts as Enter would (open, or select)."""
         if key in self.rows:
             self.pending = None
             self.focus = key
-            self._open(key)
+            self._enter(key)
         return self._screen
 
     def goto(self, at: str) -> dict:
         """Show the place a location names (the address bar, the browser's back and forward); the run
         screen when it names nothing. The row each item is opened from keeps the focus below it."""
-        got = parse_location(at, self.reader.runs())
-        run, stack = got if got is not None else (None, [])
         self.pending = None
         if at != self.location():
             self._moved()
+        raw = (at or "").strip().strip("/")
+        if raw in FACTORY_PLACES:
+            self._enter_place(raw)
+            self.refresh()
+            return self._screen
+        got = parse_location(at, self.reader.runs())
+        run, stack = got if got is not None else (None, [])
+        self._enter_place("run")
         if stack:
             self.stack_run, self.view_run = run, None
             for i, item in enumerate(stack):
@@ -992,9 +1235,36 @@ class Session:
                 self.focus_by[below] = ticket_key(item["id"]) if item["kind"] == "ticket" else agent_key(item["id"], item["label"])
         else:
             self.view_run = run
+            if run:
+                self.focus_by["runs"] = f"r:{run}"  # back leads to Runs, onto this run
         self.stack = stack
         self.refresh()
         return self._screen
+
+    def _go(self, place: str) -> None:
+        """1-4: the Board, Runs, the Run screen (the newest run) or Ship."""
+        self._moved()
+        self._enter_place(place)
+        self.refresh()
+
+    def _enter_place(self, place: str) -> None:
+        if place != self.place:
+            self.selected, self.filter = [], ""
+        self.place, self.stack, self.view_run = place, [], None
+
+    def _enter(self, key: str | None) -> None:
+        """Enter on a row: open a ticket, an agent or a run; select a ticket on the Board or Ship."""
+        prefix = SELECTED_ROW.get(self.place)
+        if key and prefix and key.startswith(prefix):
+            tid = key[len(prefix):]
+            self.selected = [i for i in self.selected if i != tid] if tid in self.selected else [*self.selected, tid]
+            self.refresh()
+        elif key and self.place == "runs" and key.startswith("r:"):
+            self._moved()
+            self.place, self.view_run, self.stack = "run", key[2:], []
+            self.refresh()
+        else:
+            self._open(key)
 
     def _open(self, key: str | None) -> None:
         if not key:
@@ -1024,7 +1294,7 @@ class Session:
             if not self.stack:
                 self.view_run = self.stack_run if self.stack_run != self.run_id else None
         elif self.view_run:
-            self.view_run = None
+            self.view_run, self.place = None, "runs"  # as in the panel: a past run leads back to Runs
         else:
             return
         self._moved()

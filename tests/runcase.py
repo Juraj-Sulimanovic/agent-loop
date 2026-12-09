@@ -172,6 +172,21 @@ def write_at(path: Path, text: str, when) -> None:
     _write(path, text, when)
 
 
+# The factory view's CLI output, as the panel's board test has it: `tickets --all`, `handoffs` and
+# `stack plan`.
+TICKETS = [
+    {"id": "900", "ref": "#900", "name": "Ready one", "status": "ready", "reason": ""},
+    {"id": "901", "ref": "#901", "name": "Blocked one", "status": "blocked", "reason": "waiting on #900"},
+]
+NOTES = [
+    {"id": "825", "status": "ready", "title": "Filter runs", "risk": "high",
+     "body": "## Commit message\nfilter the runs list\n\n## Decisions\n- keep the index\n"},
+    {"id": "826", "status": "needs-human", "title": "Export runs", "body": ""},
+    {"id": "830", "status": "shipped", "title": "Old one", "pr": "https://github.com/acme/repo/pull/12", "body": ""},
+]
+STACK = {"stacks": [{"tickets": [{"id": "825"}]}]}
+
+
 def materialize(case: dict, root: Path) -> Path:
     """Write the case's state folder under `root`; returns the run folder. Call inside pinned_utc()."""
     case = copy.deepcopy(case)

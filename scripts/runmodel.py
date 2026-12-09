@@ -1217,6 +1217,90 @@ def detail(run_dir: Path, snap: dict, ticket: str, label: str | None = None, now
     """The detail of a ticket or one of its agents in the run of `snap`, built now."""
     return Detailer(git).detail(run_dir, snap, ticket, label, now_ms)
 
+# --- the factory: the board, past runs and what is ready to ship -----------------------------------
+#
+# Ported from the panel's reader (`loadFactory`). The board and the ship list come from the CLI's
+# output (`tickets --all`, `handoffs`, `stack plan`), which `supersprint.py factory` gathers; a part
+# that could not be read is None and leaves its part empty. Past runs come from the runs' snapshots.
+
+COLUMNS = ("Ready", "Blocked", "In a run", "Needs you", "Ready to ship")
+NOT_OPEN = {"ready", "deferred", "stopped", "planned", "needs-human"}
+
+
+def _natural(ref: str) -> list:
+    """A ref as a sort key that orders the numbers in it by value: #99 before #1000, DSH-9 before DSH-10."""
+    return [(0, int(part), "") if part.isdigit() else (1, 0, part.lower()) for part in re.findall(r"\d+|\D+", ref)]
+
+
+def commit_line(body: str) -> str:
+    """The first line of a handoff note's commit message."""
+    m = re.search(r"^## Commit message\n([\s\S]*?)(?=\n## |\Z)", body or "", re.M)
+    return next((line.strip() for line in (m.group(1) if m else "").split("\n") if line.strip()), "")
+
+
+def board(tickets: list[dict] | None, notes: list[dict] | None, snap: dict | None) -> list[dict]:
+    """The board's cards {id, ref, name, column, reason}, by column, then by ref."""
+    cards: dict[str, dict] = {}
+    for t in tickets or []:
+        tid = str(t.get("id") or "")
+        status = t.get("status")
+        column = {"ready": "Ready", "blocked": "Blocked", "in-flight": "In a run"}.get(status) if tid else None
+        if column:
+            cards[tid] = {"id": tid, "ref": t.get("ref") or f"#{tid}", "name": t.get("name") or "", "column": column,
+                          "reason": t.get("reason") or ""}
+    for n in notes or []:
+        tid = str(n.get("id") or "")
+        column = {"needs-human": "Needs you", "ready": "Ready to ship"}.get(n.get("status")) if tid else None
+        if column:
+            prev = cards.get(tid, {})
+            cards[tid] = {"id": tid, "ref": prev.get("ref") or f"#{tid}", "name": n.get("title") or prev.get("name") or "",
+                          "column": column, "reason": prev.get("reason", "") if column == "Needs you" else ""}
+    for t in (snap or {}).get("tickets", []):
+        if t["phase"] != "Done" and t["status"] not in NOT_OPEN:
+            cards[t["id"]] = {"id": t["id"], "ref": t["ref"], "name": t["name"], "column": "In a run", "reason": t["why"]}
+    return sorted(cards.values(), key=lambda c: (COLUMNS.index(c["column"]), _natural(c["ref"])))
+
+
+def ship_list(notes: list[dict] | None, stack: dict | None, cards: list[dict]) -> list[dict]:
+    """The ready and shipped tickets {id, ref, title, commit, risk, stack, pr, status}: `stack` is
+    where a ready one sits in its stack ("2 of 3"), from the stack plan."""
+    where: dict[str, str] = {}
+    stacks = stack.get("stacks") if isinstance(stack, dict) else None
+    for s in stacks if isinstance(stacks, list) else []:
+        members = [t for t in (s.get("tickets") or []) if isinstance(t, dict) and t.get("id")]
+        for i, t in enumerate(members):
+            where[str(t["id"])] = f"{i + 1} of {len(members)}"
+    by_id = {c["id"]: c for c in cards}
+    out = []
+    for n in notes or []:
+        tid = str(n.get("id") or "")
+        if not tid or n.get("status") not in ("ready", "shipped"):
+            continue
+        card = by_id.get(tid, {})
+        out.append({"id": tid, "ref": card.get("ref") or f"#{tid}", "title": n.get("title") or card.get("name") or "",
+                    "commit": commit_line(n.get("body") or ""), "risk": n.get("risk") or "normal",
+                    "stack": where.get(tid, ""), "pr": n.get("pr") or "", "status": n["status"]})
+    return out
+
+
+def past_run(s: dict) -> dict:
+    """A run as the Runs screen lists it: {id, outcome, startedMs, durationMs, costUsd, tickets, ready,
+    needsYou}. The outcome is the run's liveness, with a quiet run counted as running."""
+    outcome = {"quiet": "running"}.get(s["liveness"], s["liveness"])
+    return {"id": s["runId"], "outcome": outcome, "startedMs": s["startedMs"],
+            "durationMs": max(0, s["nowMs"] - s["startedMs"]), "costUsd": s["usage"]["costUsd"],
+            "tickets": len(s["tickets"]), "ready": s["counts"]["ready"], "needsYou": s["counts"]["needsHuman"]}
+
+
+def factory(tickets: list[dict] | None, notes: list[dict] | None, stack: dict | None, snaps: list[dict],
+            now_ms: int) -> dict:
+    """The factory view {board, runs, ship, at}. `snaps` are the runs' snapshots, the newest last:
+    the newest one's open tickets are on the board as in a run."""
+    cards = board(tickets, notes, snaps[-1] if snaps else None)
+    runs_ = sorted((past_run(s) for s in snaps), key=lambda r: r["startedMs"], reverse=True)
+    return {"board": cards, "runs": runs_, "ship": ship_list(notes, stack, cards), "at": now_ms}
+
+
 def runs(runs_dir: Path) -> list[str]:
     """The run ids under `<state>/runs`, oldest first by their run.json's mtime, whatever the names
     (the CLI's rule): the last is the newest run. A folder without a run.json is not a run."""
