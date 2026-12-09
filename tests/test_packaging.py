@@ -58,9 +58,11 @@ class PackagingTest(unittest.TestCase):
             self.assertNotRegex(text, r"@import|url\(", name)
 
     def test_the_scripts_need_no_python_packages(self):
-        """Every script imports only the standard library and its sibling scripts."""
+        """Every script imports only the standard library and its sibling scripts. The one exception
+        is the terminal UI, which may import Textual and Rich (only when `tui` runs)."""
         scripts = ROOT / "scripts"
         siblings = {p.stem for p in scripts.glob("*.py")}
+        optional = {"tui.py": {"textual", "rich"}}
         for path in scripts.glob("*.py"):
             for node in ast.walk(ast.parse(path.read_text())):
                 if isinstance(node, ast.Import):
@@ -71,7 +73,8 @@ class PackagingTest(unittest.TestCase):
                     continue
                 for name in names:
                     top = name.split(".")[0]
-                    self.assertTrue(top in sys.stdlib_module_names or top in siblings or top == "__future__",
+                    self.assertTrue(top in sys.stdlib_module_names or top in siblings or top == "__future__"
+                                    or top in optional.get(path.name, set()),
                                     f"{path.name} imports {name}")
 
 

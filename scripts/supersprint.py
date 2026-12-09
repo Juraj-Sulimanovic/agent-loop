@@ -45,6 +45,8 @@ Commands:
     serve [--port N] [--no-open] [--detach] [--stop]
                                     the live dashboard in the browser, served from this machine only;
                                     a second serve opens the one running; --stop ends it
+    tui                             the same live screens in the terminal (needs Textual: run it with
+                                    `uv run --with textual`)
     findings [--runs N] [--json]    review findings that recur across recent runs, to fix at the source
     ingest PATH ... [--kind K] [--title T] [--date D] [--id ID]
                                     copy a file or folder into the project knowledge, with text versions
@@ -1829,6 +1831,15 @@ def cmd_serve(a) -> None:
     dashboard.serve(p.dir, p.root, a.port, open_page=not a.no_open, show_token=not a.detached)
 
 
+def cmd_tui(a) -> None:
+    """The live screens in the terminal (tui.py), with Textual; without it, how to run it anyway."""
+    import dashboard
+    import tui
+    p = require_project(a.config)
+    tui.require_textual()
+    tui.run(dashboard.sessions(p.dir, dashboard.cli_runner(p.dir, p.root))())
+
+
 def cmd_handoffs(a) -> None:
     p = require_project(a.config)
     notes = [h for h in handoffs(p) if not a.status or h.get("status") == a.status]
@@ -1992,6 +2003,7 @@ def main(argv: list[str] | None = None) -> None:
     x.add_argument("--stop", action="store_true", help="end the dashboard of this project")
     x.add_argument("--detached", action="store_true", help=argparse.SUPPRESS)  # the child of --detach: no token in its log
     x.set_defaults(fn=cmd_serve)
+    x = sub.add_parser("tui", help="the live screens in the terminal (needs Textual)"); x.set_defaults(fn=cmd_tui)
     x = sub.add_parser("handoffs"); x.add_argument("--status"); x.set_defaults(fn=cmd_handoffs)
     x = sub.add_parser("mark"); x.add_argument("id"); x.add_argument("status", choices=["ready", "needs-human", "shipped"]); x.add_argument("--pr"); x.set_defaults(fn=cmd_mark)
     x = sub.add_parser("findings"); x.add_argument("--runs", type=int, default=10); x.add_argument("--json", action="store_true")

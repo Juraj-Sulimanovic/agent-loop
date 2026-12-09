@@ -185,10 +185,15 @@ def make_server(state_dir: Path, port: int = 0, session_factory: Callable[[], ob
     yet serving. Each browser tab gets its own session from `session_factory`; the default one runs
     its actions' commands through `run_command`, and every tab shares one read of the factory view."""
     state_dir = Path(state_dir)
+    return DashboardServer(state_dir, port, session_factory or sessions(state_dir, run_command, clock))
+
+
+def sessions(state_dir: Path, run_command: screens.Runner | None, clock: Callable[[], int] = runmodel.clock) -> Callable[[], screens.Session]:
+    """What makes a window's session over the state folder: its actions run through `run_command`,
+    and every session it makes shares one read of the factory view. The terminal UI uses it too."""
+    state_dir = Path(state_dir)
     feed = screens.FactoryFeed(factory_source(run_command), clock) if run_command else None
-    factory = session_factory or (lambda: screens.Session(state_dir, clock, run_command,
-                                                          screens.RunReader(state_dir, factory=feed)))
-    return DashboardServer(state_dir, port, factory)
+    return lambda: screens.Session(state_dir, clock, run_command, screens.RunReader(state_dir, factory=feed))
 
 
 class Handler(BaseHTTPRequestHandler):

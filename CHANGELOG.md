@@ -5,6 +5,13 @@ minor version can change configuration keys, and its entry says how to update.
 
 ## Unreleased
 
+### Added
+
+- **`supersprint.py tui`: the dashboard's screens in the terminal**, for tmux and SSH. It shows the
+  same screens as `serve`, with the same keys, live. In a narrow terminal it drops cost, then tokens,
+  the context bar and the model before it cuts names. It needs Textual (run it with
+  `uv run --with textual`); without it, it says how to run it, and that `serve` needs nothing.
+
 ### Changed
 
 - **The panel reads a run only through the run model.** Its ticket and agent drill-down asks
