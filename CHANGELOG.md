@@ -14,6 +14,14 @@ minor version can change configuration keys, and its entry says how to update.
   converge, a failed handoff, a planner's question, a stopped run), and the actions with the
   sentence each asks before it runs or the reason it can't. `tickets --board` lists every card on the
   tracker with its column.
+- **The dashboard serves the board live and runs its actions.** A tab opened with `?view=board` gets
+  the board on its event stream whenever it changes, and the drawer of the ticket at its address,
+  with the ticket's plan, review rounds, agents, handoff note and diff, which follows the ticket
+  while it moves. `POST /act` runs one of the board's actions by its id (start or plan the ready
+  tickets, stop or resume the run, build the plans, stop a ticket, retry its handoff, mark it
+  ready), only when the board just built offers it for those tickets, under the same local-only
+  rules as every other request. `supersprint.py board --inputs` prints what the board reads besides
+  the runs.
 - **`supersprint.py tui`: the dashboard's screens in the terminal**, for tmux and SSH. It shows the
   same screens as `serve`, with the same keys, live. In a narrow terminal it drops cost, then tokens,
   the context bar and the model before it cuts names. It needs Textual (run it with

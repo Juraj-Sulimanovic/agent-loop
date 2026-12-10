@@ -54,6 +54,19 @@ wording lives there, so every view of the board says the same. Its golden files 
 `tests/golden/board/`, built from the cases in `tests/fixtures/boards/` (each names a run case and the
 CLI output beside it), and written again with `UPDATE_GOLDEN=1 python3 -m unittest tests.test_board`.
 
+`scripts/boardview.py` serves the board in the dashboard: a tab opened with `?view=board` gets a
+`BoardSession`, which builds `board-1` on every refresh from the runs (read in process, through the
+session's `RunReader`) and from `supersprint.py board --inputs` (the tracker's cards, the ship notes
+and the stack plan, read through a shared `FactoryFeed` because the tracker is slow), and the drawer
+from the Detailer's detail of the ticket at the tab's location (`ticket/<id>`), in the run its card
+names or, for a ticket built in an earlier run, the run its ship note names. `POST /act`
+{action, tickets?, input?} names an action by its id; it runs only when the board just built offers
+it for those tickets (`boardmodel.action_context`), with ticket ids taken from that board, and the
+command runs through `screens.run_action`, as the screens' keys do. The page's confirmation is the
+only ask. Its tests are `tests/test_boardview.py` (the session over the board cases, with a fake
+clock and command runner) and `tests/test_dashboard.py` (in process, with the route's safety rules).
+The rule that the page draws any screen generically still holds for the screen tabs.
+
 `scripts/screens.py` is the screen model: the panel's screens as plain data (rows of cells with
 tones, bars, drop priorities and blocks of long text), behind a `Session` that takes keys, clicks
 and locations and refreshes; what is open (a ticket, then one of its agents) is a location the page

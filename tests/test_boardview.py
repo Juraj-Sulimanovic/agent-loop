@@ -1,0 +1,315 @@
+"""The dashboard's board session (`boardview.BoardSession`) over the board cases of
+tests/fixtures/boards/, with a fake clock, the inputs fed in the foreground and a recording command
+runner: the board it serves, the drawer, and the actions it runs or refuses.
+
+    python3 -m unittest discover -s tests
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.stdin = io.StringIO("")
+import boardmodel  # noqa: E402
+import boardview  # noqa: E402
+import runcase  # noqa: E402
+import runmodel  # noqa: E402
+import screens  # noqa: E402
+from runcase import board_case, ms  # noqa: E402
+from test_board import Base as BoardBase  # noqa: E402
+
+RUN_ID = runcase.RUN_ID
+
+
+def inputs_of(case: dict) -> dict:
+    """What `board --inputs` prints for a case."""
+    return {"cards": case["cards"], "notes": case["notes"], "stack": case["stack"], "project": case["project"], "errors": []}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        zone = runcase.pinned_utc()
+        zone.__enter__()
+        self.addCleanup(zone.__exit__, None, None, None)
+        self.calls: list[list[str]] = []
+        self.answer = (0, "", "")
+        self.reads = 0
+
+    def cli(self, argv: list[str]) -> tuple[int, str, str]:
+        self.calls.append(list(argv))
+        return self.answer
+
+    def session(self, name: str, **changes) -> boardview.BoardSession:
+        case = {**board_case(name), **changes}
+        root = self.tmp / name
+        if case["run"]:
+            state = runcase.materialize(case["run"], root).parent.parent
+            self.now, alive = ms(case["run"]["now"]), case["run"]["pidAlive"]
+        else:
+            state, self.now, alive = root / ".supersprint", ms(case["now"]), False
+            (state / "runs").mkdir(parents=True)
+        self.case = case
+        self.data = inputs_of(case)
+
+        def source() -> dict:
+            self.reads += 1
+            return self.data
+
+        self.feed = screens.FactoryFeed(source, lambda: self.now, background=False)
+        reader = screens.RunReader(state, alive=lambda pid: alive, git=runcase.fake_git)
+        return boardview.BoardSession(state, lambda: self.now, self.cli, reader, self.feed)
+
+    @staticmethod
+    def ticket(b: dict, tid: str) -> dict:
+        return next(t for t in b["tickets"] if t["id"] == tid)
+
+
+class BoardTest(Base):
+    def test_the_board_is_the_board_model_s(self):
+        for name in ("idle", "mid-build", "stopped", "checks-failed", "handoff-failed"):
+            with self.subTest(case=name):
+                s = self.session(name)
+                expect = BoardBase.build(self, board_case(name), f"{name}-expect")
+                self.assertEqual(s.payload()["board"], expect)
+                self.assertEqual(s.payload()["board"]["shape"], "board-1")
+
+    def test_the_feed_s_errors_show_on_the_board(self):
+        s = self.session("idle")
+        self.data = {**self.data, "cards": None, "errors": ["`tickets --board`: no tracker"]}
+        self.feed.stale()
+        s.refresh()
+        self.assertEqual(s.payload()["board"]["errors"], ["`tickets --board`: no tracker"])
+
+    def test_the_clock_alone_is_no_change_on_a_settled_board(self):
+        for name in ("idle", "stopped", "checks-failed"):
+            with self.subTest(case=name):
+                s = self.session(name)
+                s.goto(f"ticket/{s.board['tickets'][0]['id']}")
+                self.now += 60_000
+                self.assertFalse(s.refresh())
+                self.assertEqual(s.payload()["board"]["nowMs"], self.now)
+                self.assertFalse(s.live())
+
+    def test_a_live_run_s_line_moves_with_the_clock(self):
+        s = self.session("mid-build")
+        self.assertTrue(s.live())
+        self.now += 60_000
+        self.assertTrue(s.refresh())
+
+
+class DrawerTest(Base):
+    def test_a_run_ticket_opens_the_detailer_s_detail(self):
+        s = self.session("checks-failed")
+        s.goto("ticket/824")
+        d = s.payload()["drawer"]
+        self.assertEqual((d["ticketId"], d["runId"]), ("824", RUN_ID))
+        self.assertEqual(d["detail"], s.reader.detail(RUN_ID, s.snap, "824", None, self.now))
+        self.assertEqual(s.location(), "ticket/824")
+
+    def test_a_ticket_built_in_an_earlier_run_opens_that_run_s_detail(self):
+        """Run A built #824 to ready, then run B started: the To ship card's drawer is run A's detail."""
+        s = self.session("ready-to-ship")
+        older = s.snaps[RUN_ID]
+        newer = s.reader.runs_dir / "20261027-120000"
+        newer.mkdir()
+        (newer / "run.json").write_text(json.dumps({"id": newer.name, "started": "2026-10-27T12:00:00", "tickets": {}}))
+        s.refresh()
+        self.assertEqual(s.snap["runId"], newer.name)
+        self.assertEqual(self.ticket(s.board, "824")["column"], "to-ship")
+        self.assertIsNone(self.ticket(s.board, "824")["run"])
+        s.goto("ticket/824")
+        d = s.payload()["drawer"]
+        self.assertEqual((d["ticketId"], d["runId"]), ("824", RUN_ID))
+        self.assertIsNotNone(d["detail"])
+        self.assertEqual(d["detail"], s.reader.detail(RUN_ID, older, "824", None, self.now))
+
+    def test_a_ticket_without_a_run_has_no_detail(self):
+        s = self.session("mid-build")
+        s.goto("ticket/900")
+        self.assertEqual(s.payload()["drawer"], {"ticketId": "900", "runId": None, "detail": None})
+
+    def test_a_location_that_names_nothing_opens_no_drawer(self):
+        s = self.session("mid-build")
+        for at in ("", "ticket", "ticket/", "ticket/999", "run/x/ticket/824", "ticket/824/agent/x", "../../etc", "ticket/%2e%2e"):
+            with self.subTest(at=at):
+                s.goto(at)
+                self.assertIsNone(s.payload()["drawer"])
+                self.assertEqual(s.location(), "")
+
+    def test_an_id_is_percent_encoded(self):
+        self.assertEqual(boardview.parse_location("ticket/ABC%2F1"), "ABC/1")
+        self.assertEqual(boardview.location_of("ABC/1"), "ticket/ABC%2F1")
+
+    def test_a_drawer_opened_before_the_tracker_is_read_waits_for_it(self):
+        """A reload opens the stream at the address before the background read of the tracker ends."""
+        s = self.session("mid-build")
+        data = self.data
+        self.data = None  # the first read has not ended: `get` has nothing yet
+        s.inputs = feed = screens.FactoryFeed(lambda: self.data, lambda: self.now, background=False)
+        feed.get = lambda: (None, None, "")  # type: ignore[method-assign]
+        s.read = False
+        s.goto("ticket/900")  # a backlog card: on the board only once the tracker is read
+        self.assertEqual((s.location(), s.payload()["drawer"]), ("ticket/900", None))
+        self.assertTrue(s.live())
+        feed.get = lambda: (data, self.now, "")  # type: ignore[method-assign]
+        self.assertTrue(s.refresh())
+        self.assertEqual(s.payload()["drawer"], {"ticketId": "900", "runId": None, "detail": None})
+
+    def test_an_unchanged_board_reads_no_detail_again(self):
+        """The ticket that needs you and the drawer's ticket each keep their detail between refreshes."""
+        s = self.session("checks-failed")
+        s.goto("ticket/825")
+        built = []
+        real = runmodel.Detailer._ticket
+
+        def counting(detailer, run_dir, entries, run, row, now):
+            built.append(row["id"])
+            return real(detailer, run_dir, entries, run, row, now)
+
+        with mock.patch.object(runmodel.Detailer, "_ticket", counting):
+            self.now += 1000
+            self.assertFalse(s.refresh())
+            self.assertFalse(s.refresh())
+        self.assertEqual(built, [])
+        self.assertEqual(s.payload()["drawer"]["ticketId"], "825")
+
+    def test_the_drawer_follows_its_ticket(self):
+        s = self.session("mid-build")
+        s.goto("ticket/824")
+        agents = lambda: {a["label"]: a["state"] for a in s.payload()["drawer"]["detail"]["agents"]}  # noqa: E731
+        self.assertEqual(agents()["review-spec"], "running")
+        self.now += 2000
+        runcase.write_at(s.reader.runs_dir / RUN_ID / "824.review-spec.json", "{}", self.now)
+        self.assertTrue(s.refresh())
+        self.assertEqual(agents()["review-spec"], "done")
+
+
+class ActTest(Base):
+    def test_stop_run_stops_the_live_run(self):
+        s = self.session("mid-build")
+        code, answer = s.act("stop-run")
+        self.assertEqual((code, answer["ok"], self.calls), (200, True, [["stop", RUN_ID]]))
+        self.assertEqual(answer["notice"], {"text": "Stopping the run", "tone": "ok"})
+        self.assertEqual(s.payload()["notice"], answer["notice"])
+
+    def test_start_takes_every_ready_ticket_in_board_order(self):
+        s = self.session("idle")
+        code, answer = s.act("start")
+        self.assertEqual((code, self.calls), (200, [["run", "900", "901", "--detach"]]))
+        self.assertEqual(answer["notice"]["text"], "Starting #900 #901")
+        self.calls.clear()
+        self.assertEqual(s.act("plan", ["901", "900", "901"])[0], 200)
+        self.assertEqual(self.calls, [["run", "900", "901", "--plan", "--detach"]])
+
+    def test_start_refuses_a_ticket_that_is_not_ready_or_not_on_the_board(self):
+        s = self.session("idle")
+        for tickets, why in ((["902"], "#902 is not ready."), (["--resume"], "--resume is not on the board."),
+                             (["900", "999"], "999 is not on the board.")):
+            with self.subTest(tickets=tickets):
+                code, answer = s.act("start", tickets)
+                self.assertEqual((code, answer["ok"], answer["notice"]["text"]), (409, False, why))
+        self.assertEqual(self.calls, [])
+
+    def test_mark_ready_marks_a_ticket_that_needs_you(self):
+        s = self.session("checks-failed")
+        code, answer = s.act("mark-ready", ["824"])
+        self.assertEqual((code, self.calls), (200, [["mark", "824", "ready"]]))
+
+    def test_a_ticket_action_needs_one_ticket_that_lists_it(self):
+        s = self.session("checks-failed")
+        for tickets in ([], ["824", "825"], ["825"]):
+            with self.subTest(tickets=tickets):
+                code, _ = s.act("mark-ready", tickets)
+                self.assertEqual(code, 409)
+        self.assertEqual(self.calls, [])
+
+    def test_a_ticket_that_needs_you_from_its_note_alone_can_only_be_marked_ready(self):
+        notes = [{"id": "905", "status": "needs-human", "title": "Ticket 905", "updated": "",
+                  "body": "## Summary\n**Needs you:** handoff failed\n"}]
+        s = self.session("handoff-failed", notes=notes)
+        self.assertEqual(self.ticket(s.board, "905")["actions"], ["mark-ready"])
+        self.assertEqual(s.act("retry-handoff", ["905"])[0], 409)
+        self.assertEqual(s.act("mark-ready", ["905"])[0], 200)
+        self.assertEqual(self.calls, [["mark", "905", "ready"]])
+
+    def test_resume_runs_on_a_stopped_run_only(self):
+        s = self.session("stopped")
+        self.assertEqual(s.act("resume")[0], 200)
+        self.assertEqual(self.calls, [["run", "--resume", RUN_ID, "--detach"]])
+        self.assertEqual(s.act("resume", ["824"])[1]["notice"]["text"], "This action takes no tickets.")
+        self.calls.clear()
+        live = self.session("mid-build")
+        code, answer = live.act("resume")
+        self.assertEqual((code, answer["notice"]["text"], self.calls), (409, "Only a stopped run can be resumed.", []))
+
+    def test_an_unknown_action_or_an_input_runs_nothing(self):
+        s = self.session("mid-build")
+        self.assertEqual(s.act("rm")[0], 404)
+        self.assertEqual(s.act("stop-run", [], {"text": "x"})[0], 400)
+        self.assertEqual(self.calls, [])
+
+    def test_a_failed_command_says_why(self):
+        s = self.session("mid-build")
+        self.answer = (1, "", "No such run.\n")
+        code, answer = s.act("stop-run")
+        self.assertEqual((code, answer["ok"], answer["notice"]), (200, False, {"text": "No such run.", "tone": "error"}))
+
+    def test_a_run_s_warnings_show_with_its_notice(self):
+        s = self.session("idle")
+        self.answer = (0, "", "skipped #901: blocked\n")
+        self.assertEqual(s.act("start")[1]["notice"]["text"], "Starting #900 #901 · skipped #901: blocked")
+
+    def test_a_success_reads_the_inputs_again(self):
+        s = self.session("mid-build")
+        reads = self.reads
+        s.act("stop-run")
+        self.assertEqual(self.reads, reads + 1)  # read again at once, not in 10 s
+        self.answer = (1, "", "no")
+        s.act("stop-run")
+        self.assertEqual(self.reads, reads + 1)
+
+    def test_a_view_without_a_runner_can_t_act(self):
+        s = self.session("mid-build")
+        s.run_command = None
+        code, answer = s.act("stop-run")
+        self.assertEqual((code, answer["ok"], answer["notice"]["text"]), (200, False, "This view can't run commands."))
+
+    def test_the_notice_stays_until_the_drawer_moves(self):
+        s = self.session("mid-build")
+        s.act("stop-run")
+        s.refresh()
+        self.assertIsNotNone(s.payload()["notice"])
+        s.goto("ticket/824")
+        self.assertIsNone(s.payload()["notice"])
+
+
+class ContextTest(Base):
+    """`boardmodel.action_context`: the board decides, and the ids come from it."""
+
+    def test_the_refs_come_from_the_tracker(self):
+        case = board_case("idle")
+        cards = [dict(c, ref=f"T-{c['id']}") for c in case["cards"]]
+        b = boardmodel.board(cards, case["notes"], None, [], {}, {}, {}, ms(case["now"]))
+        action, c = boardmodel.action_context(b, {"cards": cards, "notes": []}, None, "start", ["901"])
+        self.assertEqual((action.id, c.chosen, c.refs), ("start", ("901",), "T-901"))
+        self.assertEqual(action.argv(c), ["run", "901", "--detach"])
+
+    def test_a_disabled_action_gives_the_board_s_reason(self):
+        b = self.session("idle").board
+        self.assertEqual(boardmodel.action_context(b, {}, None, "stop-run", []), "Nothing is running.")
+        self.assertEqual(boardmodel.action_context(b, {}, None, "nope", []), "There is no action “nope”.")
+
+
+if __name__ == "__main__":
+    unittest.main()
