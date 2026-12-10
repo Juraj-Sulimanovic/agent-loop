@@ -21,6 +21,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -354,6 +355,22 @@ class ActionTest(Base):
         self.assertFalse(self.action(b, "stop-ticket")["enabled"])
 
 
+class GatherTest(Base):
+    def test_a_passed_builder_and_detailer_are_reused(self):
+        import runmodel
+        case = board_case("checks-failed")
+        runs_dir = runcase.materialize(case["run"], self.tmp / "case").parent
+        now = ms(case["run"]["now"])
+        builder = runmodel.Builder(runcase.fake_git)
+        detailer = runmodel.Detailer(builder=builder)
+        alive = lambda pid: False  # noqa: E731
+        got = boardmodel.gather(runs_dir, now, alive, builder=builder, detailer=detailer)
+        self.assertEqual(got, boardmodel.gather(runs_dir, now, alive, git=runcase.fake_git))
+        with mock.patch.object(runmodel, "Builder", side_effect=AssertionError("a new builder")), \
+                mock.patch.object(runmodel, "Detailer", side_effect=AssertionError("a new detailer")):
+            self.assertEqual(boardmodel.gather(runs_dir, now, alive, builder=builder, detailer=detailer), got)
+
+
 class GlanceTest(Base):
     def test_the_headline_of_each_state(self):
         expect = {"idle": ("idle", "2 tickets ready · nothing running"), "mid-build": ("running", "Sprint run · 4 tickets"),
@@ -440,6 +457,15 @@ class CommandTest(Base):
         self.assertEqual(b["ship"]["stacks"], [{"id": "stack-1", "base": "main",
                                                 "tickets": [{"id": "825", "branch": "feat/825", "commit": None, "below": None}]}])
         self.assertEqual(b["glance"]["headline"], "Run finished · 1 ready to ship")
+
+    def test_board_inputs_prints_what_the_board_reads_besides_the_runs(self):
+        state = self.setUpProject()
+        got = self.cli(state, "board", "--inputs")
+        self.assertEqual(sorted(got), ["cards", "errors", "notes", "project", "stack"])
+        self.assertEqual(got["cards"], self.cli(state, "tickets", "--board"))
+        self.assertEqual((got["notes"], got["stack"], got["errors"]), ([], {"stacks": []}, []))
+        b = self.cli(state, "board")
+        self.assertEqual(got["project"], b["project"])
 
     def test_a_template_sprint_has_no_fields(self):
         state = self.setUpProject()

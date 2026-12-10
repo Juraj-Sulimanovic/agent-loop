@@ -1828,26 +1828,36 @@ def sprint_of(p: Project) -> dict:
             "goal": goal.group(1) if goal else None}
 
 
-def cmd_board(a) -> None:
-    """The board as JSON (boardmodel, shape board-1): what the dashboard's board draws. The tracker's
+def board_inputs(p: Project) -> dict:
+    """What the board reads besides the runs: {cards, notes, stack, project, errors}. The tracker's
     cards, the ship notes and the stack plan come from this CLI's own `tickets --board`, `handoffs`
-    and `stack plan`, run side by side; one that fails leaves its part empty and is named in
-    `errors`. The runs are read from their folders, with the checks and review rounds of the newest
-    run's tickets that need you."""
+    and `stack plan`, run side by side; one that fails is None and is named in `errors`."""
+    cards, notes, stack = cli_parts(p, [["tickets", "--board"], ["handoffs"], ["stack", "plan"]])
+    cfg = p.config
+    return {"cards": cards[0] if isinstance(cards[0], list) else None,
+            "notes": notes[0] if isinstance(notes[0], list) else None,
+            "stack": stack[0] if isinstance(stack[0], dict) else None,
+            "project": {"name": cfg["name"] or p.repo_name, "repo": cfg["repo"], "base": cfg["base"],
+                        "sprint": sprint_of(p), "checks": list(cfg["checks"])},
+            "errors": [e for _, e in (cards, notes, stack) if e]}
+
+
+def cmd_board(a) -> None:
+    """The board as JSON (boardmodel, shape board-1): what the dashboard's board draws, from
+    `board_inputs` and the runs, read from their folders with the checks and review rounds of the
+    newest run's tickets that need you. With --inputs, only what it reads besides the runs: the
+    dashboard reads that on a slow cadence and the runs itself."""
     import boardmodel
     import runmodel
     p = require_project(a.config)
-    cards, notes, stack = cli_parts(p, [["tickets", "--board"], ["handoffs"], ["stack", "plan"]])
+    got = board_inputs(p)
+    if a.inputs:
+        print_json(got)
+        return
     now = runmodel.clock()
     snaps, checks, details = boardmodel.gather(runs_dir(p), now)
-    cfg = p.config
-    project = {"name": cfg["name"] or p.repo_name, "repo": cfg["repo"], "base": cfg["base"],
-               "sprint": sprint_of(p), "checks": list(cfg["checks"])}
-    out = boardmodel.board(cards[0] if isinstance(cards[0], list) else None,
-                           notes[0] if isinstance(notes[0], list) else None,
-                           stack[0] if isinstance(stack[0], dict) else None,
-                           snaps, checks, details, project, now)
-    out["errors"] = [e for _, e in (cards, notes, stack) if e]
+    out = boardmodel.board(got["cards"], got["notes"], got["stack"], snaps, checks, details, got["project"], now)
+    out["errors"] = got["errors"]
     print_json(out)
 
 
@@ -2078,6 +2088,7 @@ def main(argv: list[str] | None = None) -> None:
     x.set_defaults(fn=cmd_factory)
     x = sub.add_parser("board", help="the board as JSON (board-1): columns, cards, jobs, what needs you, actions")
     x.add_argument("--json", action="store_true", help="the default; accepted for symmetry with status")
+    x.add_argument("--inputs", action="store_true", help="only what the board reads besides the runs: cards, notes, stack, project")
     x.set_defaults(fn=cmd_board)
     x = sub.add_parser("serve", help="the live dashboard in the browser, on this machine only")
     x.add_argument("--port", type=int, help="this port, or fail (default: the usual one, else any free one)")

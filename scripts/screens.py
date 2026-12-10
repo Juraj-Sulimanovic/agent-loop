@@ -881,6 +881,24 @@ ACTIONS: tuple[Action, ...] = (
 
 Runner = Callable[[list[str]], tuple[int, str, str]]  # argv for supersprint.py -> (exit code, stdout, stderr)
 
+def run_action(run_command: Runner | None, action: Action, c: Context) -> tuple[str, str, bool]:
+    """Run an action's command in its context: (the notice, its tone, whether it worked). A failed
+    command says why; what a command that worked warned about (a ticket `run` skipped) shows with
+    its result. Every view that runs an action runs it here."""
+    if run_command is None:
+        return "This view can't run commands.", "error", False
+    argv = action.argv(c)
+    try:
+        code, out, err = run_command(argv)
+    except Exception as e:  # noqa: BLE001 - whatever went wrong is the notice
+        code, out, err = 1, "", str(e)
+    if code != 0:
+        return (err or out).strip() or "the command failed", "error", False
+    # what `run` skipped, which it says on stderr and still exits 0
+    warned = "; ".join(x.strip() for x in err.splitlines() if x.strip()) if argv[0] == "run" else ""
+    return action.done(c, out) + (f" · {warned}" if warned else ""), "ok", True
+
+
 PLACES = {"1": "board", "2": "runs", "3": "run", "4": "ship"}  # the panel's keys
 FACTORY_PLACES = ("board", "runs", "ship")
 FILTERED = {"run", "board", "ship"}  # the screens `/` filters
@@ -1104,23 +1122,12 @@ class Session:
             self._show(self._screen)
             return
         self.pending = None
-        if self.run_command is None:
-            self.said = ("This view can't run commands.", "error")
-        else:
-            argv = action.argv(c)
-            try:
-                code, out, err = self.run_command(argv)
-            except Exception as e:  # noqa: BLE001 - whatever went wrong is the notice
-                code, out, err = 1, "", str(e)
-            if code == 0:
-                # what `run` skipped, which it says on stderr and still exits 0
-                warned = "; ".join(x.strip() for x in err.splitlines() if x.strip()) if argv[0] == "run" else ""
-                self.said = (action.done(c, out) + (f" · {warned}" if warned else ""), "ok")
-                self.selected = []
-                if self.reader.factory:
-                    self.reader.factory.stale()  # a started ticket moves on the board
-            else:
-                self.said = ((err or out).strip() or "the command failed", "error")
+        text, tone, ok = run_action(self.run_command, action, c)
+        self.said = (text, tone)
+        if ok:
+            self.selected = []
+            if self.reader.factory:
+                self.reader.factory.stale()  # a started ticket moves on the board
         self.picked_at = None  # a resumed or started run may be a new one
         self.refresh()
 

@@ -1,5 +1,5 @@
 """The web dashboard's server, in process on a free port: refusals, the token, the page, the event
-stream, keys, and the one-server record `serve` reuses. The page's JavaScript has no automated
+stream, keys, the board's stream and its actions (`/act`), and the one-server record `serve` reuses. The page's JavaScript has no automated
 test: it draws screens generically and is checked by hand.
 
     python3 -m unittest discover -s tests
@@ -24,11 +24,13 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.stdin = io.StringIO("")
+import boardview  # noqa: E402
 import dashboard  # noqa: E402
 import runcase  # noqa: E402
 import screens  # noqa: E402
 import supersprint as al  # noqa: E402
-from runcase import fixture, ms  # noqa: E402
+from runcase import board_case, fixture, ms  # noqa: E402
+from test_boardview import inputs_of  # noqa: E402
 
 TIMEOUT = 5
 
@@ -52,7 +54,11 @@ class Base(unittest.TestCase):
         cli = lambda argv: (self.calls.append(list(argv)), (0, "", ""))[1]  # noqa: E731 - records each CLI call
         factory = lambda: screens.Session(self.state, lambda: self.now, cli,  # noqa: E731
                                           screens.RunReader(self.state, alive=lambda pid: True, git=runcase.fake_git))
-        self.server = dashboard.make_server(self.state, 0, session_factory=factory)
+        self.inputs = inputs_of(board_case("mid-build"))  # the tracker's cards, notes and stack beside this run
+        feed = screens.FactoryFeed(lambda: self.inputs, lambda: self.now, background=False)
+        board = lambda: boardview.BoardSession(  # noqa: E731
+            self.state, lambda: self.now, cli, screens.RunReader(self.state, alive=lambda pid: True, git=runcase.fake_git), feed)
+        self.server = dashboard.make_server(self.state, 0, session_factory=factory, board_factory=board)
         self.rec = dashboard.write_record(self.server, self.tmp)
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         self.thread.start()
@@ -95,7 +101,8 @@ class Base(unittest.TestCase):
 class RefusalTest(Base):
     def test_without_the_token_everything_is_refused(self):
         for method, path, body in (("GET", "/", None), ("GET", "/dashboard.js", None), ("GET", "/events", None),
-                                   ("POST", "/key", {"tab": "x", "key": "j"})):
+                                   ("GET", "/events?view=board", None), ("POST", "/key", {"tab": "x", "key": "j"}),
+                                   ("POST", "/act", {"tab": "x", "action": "stop-run"})):
             res, _, _ = self.request(method, path, body, cookie=False)
             self.assertEqual(res.status, 403, (method, path))
             res, _, _ = self.request(method, path, body, cookie=False, headers={"Cookie": f"supersprint-{self.port}=wrong"})
@@ -105,7 +112,7 @@ class RefusalTest(Base):
 
     def test_a_foreign_host_is_refused_even_with_the_token(self):
         for method, path, body in (("GET", "/", None), ("GET", f"/?token={self.server.token}", None), ("GET", "/events", None),
-                                   ("POST", "/key", {"tab": "x", "key": "j"})):
+                                   ("POST", "/key", {"tab": "x", "key": "j"}), ("POST", "/act", {"tab": "x", "action": "stop-run"})):
             for host in (f"evil.example:{self.port}", "127.0.0.1:1", "localhost"):
                 res, _, _ = self.request(method, path, body, headers={"Host": host})
                 self.assertEqual(res.status, 403, (method, path, host))
@@ -119,6 +126,21 @@ class RefusalTest(Base):
         self.assertEqual(res.status, 403)
         res, _, _ = self.request("GET", "/key")
         self.assertEqual(res.status, 404)
+
+    def test_act_needs_json_and_a_loopback_origin(self):
+        event, res = self.first_event("/events?view=board")
+        res.close()
+        body = {"tab": event["tab"], "action": "stop-run"}
+        res, _, _ = self.request("POST", "/act", json.dumps(body).encode(), headers={"Content-Type": "text/plain"})
+        self.assertEqual(res.status, 415)
+        res, _, _ = self.request("POST", "/act", b"{not json")
+        self.assertEqual(res.status, 400)
+        for origin in ("https://evil.example", "http://127.0.0.1:1", "null"):
+            res, _, _ = self.request("POST", "/act", body, headers={"Origin": origin})
+            self.assertEqual(res.status, 403, origin)
+        res, _, _ = self.request("GET", "/act")
+        self.assertEqual(res.status, 404)
+        self.assertEqual(self.calls, [])
 
 
 class PageTest(Base):
@@ -144,6 +166,10 @@ class PageTest(Base):
                    self.request("GET", "/")[0], self.request("POST", "/key", {"tab": "x", "key": "j"})[0]]
         event, res = self.first_event()
         answers.append(res)
+        event, res = self.first_event("/events?view=board")
+        answers.append(res)
+        answers.append(self.request("POST", "/act", {"tab": event["tab"], "action": "stop-run"})[0])
+        answers.append(self.request("POST", "/act", {"tab": event["tab"], "action": "resume"})[0])
         for res in answers:
             self.assertFalse([h for h, _ in res.getheaders() if h.lower().startswith("access-control-")])
 
@@ -294,6 +320,114 @@ class FactoryTest(Base):
             source()
         source = dashboard.factory_source(lambda argv: (0, "not json", ""))
         with self.assertRaisesRegex(RuntimeError, "did not answer JSON"):
+            source()
+
+
+class BoardTest(Base):
+    """A tab opened with `?view=board`: the board on the stream, the drawer at its location, and `/act`."""
+
+    def act(self, tab: str, code: int = 200, **body) -> dict:
+        res, data, _ = self.request("POST", "/act", {"tab": tab, **body})
+        self.assertEqual(res.status, code, data)
+        return json.loads(data) if res.getheader("Content-Type", "").startswith("application/json") else {}
+
+    def test_the_stream_carries_the_board(self):
+        event, res = self.first_event("/events?view=board")
+        self.addCleanup(res.close)
+        self.assertEqual((event["board"]["shape"], event["drawer"], event["notice"], event["location"]), ("board-1", None, None, ""))
+        self.assertIn("seq", event)
+        self.assertNotIn("screen", event)
+        self.assertEqual(event["board"]["glance"]["state"], "running")
+
+    def test_the_stream_pushes_the_board_as_the_run_moves(self):
+        with mock.patch.object(dashboard, "LIVE_EVERY", 0.05):
+            event, res = self.first_event("/events?view=board")
+            self.addCleanup(res.close)
+            self.now += 60_000
+            later = self.next_event(res)
+        self.assertGreater(later["seq"], event["seq"])
+        self.assertEqual(later["board"]["nowMs"], self.now)
+
+    def test_a_stream_opened_at_a_ticket_opens_its_drawer_and_go_moves_it(self):
+        event, res = self.first_event("/events?view=board&at=ticket/824")
+        self.addCleanup(res.close)
+        self.assertEqual((event["drawer"]["ticketId"], event["drawer"]["runId"], event["location"]), ("824", runcase.RUN_ID, "ticket/824"))
+        self.assertEqual(event["drawer"]["detail"]["kind"], "ticket")
+        res2, body, _ = self.request("POST", "/go", {"tab": event["tab"], "at": "ticket/900"})
+        answer = json.loads(body)
+        self.assertEqual(answer["drawer"], {"ticketId": "900", "runId": None, "detail": None})
+        self.assertGreater(answer["seq"], event["seq"])
+        answer = json.loads(self.request("POST", "/go", {"tab": event["tab"], "at": "../../etc"})[1])
+        self.assertEqual((answer["drawer"], answer["location"]), (None, ""))
+
+    def test_a_reconnect_keeps_its_board(self):
+        event, res = self.first_event("/events?view=board&at=ticket/824")
+        res.close()
+        again, res = self.first_event(f"/events?tab={event['tab']}")
+        self.addCleanup(res.close)
+        self.assertEqual((again["tab"], again["board"]["shape"], again["location"]), (event["tab"], "board-1", "ticket/824"))
+
+    def test_act_runs_an_action_the_board_offers(self):
+        event, res = self.first_event("/events?view=board")
+        self.addCleanup(res.close)
+        answer = self.act(event["tab"], action="stop-run", tickets=[], input={})
+        self.assertEqual(self.calls, [["stop", runcase.RUN_ID]])
+        self.assertEqual((answer["ok"], answer["notice"]), (True, {"text": "Stopping the run", "tone": "ok"}))
+        self.assertGreater(answer["seq"], event["seq"])
+        self.assertEqual(answer["board"]["shape"], "board-1")
+        self.act(event["tab"], action="stop-ticket", tickets=["824"])
+        self.assertEqual(self.calls[-1], ["stop", runcase.RUN_ID, "--ticket", "824"])
+
+    def test_act_refuses_what_the_board_does_not_offer(self):
+        event, res = self.first_event("/events?view=board")
+        self.addCleanup(res.close)
+        tab = event["tab"]
+        self.assertEqual(self.act(tab, 404, action="rm")["ok"], False)
+        self.assertEqual(self.act(tab, 409, action="resume")["notice"]["text"], "Only a stopped run can be resumed.")
+        self.assertEqual(self.act(tab, 409, action="stop-ticket", tickets=["999"])["notice"]["text"], "999 is not on the board.")
+        self.act(tab, 409, action="stop-ticket", tickets=["825"])  # settled: it can't be stopped
+        self.act(tab, 409, action="start", tickets=["824"])  # running, not ready
+        self.act(tab, 400, action="stop-run", input={"text": "yes"})
+        for bad in ({}, {"action": 1}, {"action": "stop-run", "tickets": "824"}, {"action": "stop-run", "tickets": [824]},
+                    {"action": "stop-run", "tickets": ["x" * 201]}, {"action": "stop-run", "tickets": ["900"] * 51}):
+            with self.subTest(body=bad):
+                self.act(tab, 400, **bad)
+        self.assertEqual(self.calls, [])
+
+    def test_a_board_tab_takes_no_keys_and_a_screen_tab_no_act(self):
+        board, res = self.first_event("/events?view=board")
+        self.addCleanup(res.close)
+        screen, res2 = self.first_event()
+        self.addCleanup(res2.close)
+        for path, body in (("/key", {"key": "x"}), ("/click", {"row": "t:824"}), ("/filter", {"text": "x"})):
+            self.assertEqual(self.request("POST", path, {"tab": board["tab"], **body})[0].status, 404, path)
+        self.assertEqual(self.request("POST", "/act", {"tab": screen["tab"], "action": "stop-run"})[0].status, 404)
+        self.assertEqual(self.request("POST", "/act", {"tab": "nope", "action": "stop-run"})[0].status, 404)
+        self.assertEqual(self.calls, [])
+
+    def test_every_board_tab_shares_one_read_of_the_inputs(self):
+        calls: list[list[str]] = []
+
+        def cli(argv):
+            calls.append(list(argv))
+            return 0, json.dumps(self.inputs), ""
+
+        server = dashboard.make_server(self.state, 0, clock=lambda: self.now, run_command=cli)
+        self.addCleanup(server.server_close)
+        one = server.board_factory()
+        one.inputs.wait(TIMEOUT)
+        two = server.board_factory()
+        self.assertIs(one.inputs, two.inputs)
+        two.refresh()
+        self.assertEqual(calls, [["board", "--inputs"]])
+        self.assertIn("900", [t["id"] for t in two.payload()["board"]["tickets"]])
+
+    def test_a_failed_inputs_command_says_why(self):
+        source = dashboard.board_inputs_source(lambda argv: (1, "", "No tracker is configured.\n"))
+        with self.assertRaisesRegex(RuntimeError, "No tracker is configured."):
+            source()
+        source = dashboard.board_inputs_source(lambda argv: (0, "[]", ""))
+        with self.assertRaisesRegex(RuntimeError, "did not answer JSON: not an object"):
             source()
 
 

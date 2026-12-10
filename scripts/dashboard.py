@@ -12,6 +12,10 @@ Safety, because the page can see the code and will be able to act on runs:
   moves that tab's own view);
 - an action runs only a command from the screen model's action table, built there from the run's
   snapshot: a request names a key, never a command or its arguments;
+- on the board, `POST /act` names an action by its id and the tickets by theirs, under the same
+  rules; it runs only when the board just built offers that action for those tickets, and the
+  tickets passed on come from that board, never from the request. The page's confirmation is the
+  only ask: the POST is the confirmed press;
 - no CORS headers are ever sent, and the page loads nothing from the internet.
 
 One server per project: its port, token and process id are in `<state>/dashboard.json`, so a
@@ -20,7 +24,13 @@ screen over a server-sent events stream and sends keys, clicks, the filter's tex
 locations (`/go`, for the browser's back and forward) as small POSTs, each answered with the new
 screen. An action's key runs `supersprint.py` through `cli_runner`, in the project's root, and the
 Board and Ship read `supersprint.py factory` the same way, once for every tab. What is open lives in
-the page's address, so a reload or a second tab opens the stream at it. Standard library only.
+the page's address, so a reload or a second tab opens the stream at it.
+
+A tab opened with `?view=board` gets the board instead (`boardview.BoardSession`): its stream carries
+`{tab, seq, board, drawer, notice, location}`, where `board` is `board-1`, `drawer` the Detailer's
+detail of the ticket at the location ("ticket/<id>") and `notice` what the last action said. It takes
+`/go` and `/act`; the board's slow inputs come from `supersprint.py board --inputs`, read once for
+every tab. Standard library only.
 """
 
 from __future__ import annotations
@@ -45,6 +55,7 @@ from typing import Callable
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boardview  # noqa: E402
 import runmodel  # noqa: E402
 import runner  # noqa: E402
 import screens  # noqa: E402
@@ -62,6 +73,8 @@ IDLE_EVERY = 3.0  # otherwise: enough to notice a run that starts
 KEEP_SESSION = 60.0  # seconds a tab's session outlives its stream, for a reconnect
 MAX_BODY = 64 * 1024
 MAX_FILTER = 200  # characters of a filter, more than any ticket name
+MAX_TICKETS = 50  # tickets one action may name
+MAX_ID = 200  # characters of a ticket id
 COMMAND_TIMEOUT = 60  # seconds an action's command may take; each only asks or starts (--detach), so this guards a hang
 RUN_TIMEOUT = 600  # `run`: it prepares the worktrees and runs the setup commands before it detaches
 HEADERS = {
@@ -77,24 +90,41 @@ kill: Callable[[int, int], None] = os.kill
 
 
 class Tab:
-    """One browser tab: its session, a lock around it, and what it last sent."""
+    """One browser tab: its session (a screen session, or the board's), a lock around it, and what it
+    last sent."""
 
-    def __init__(self, session):
+    def __init__(self, session, kind: str = "screen"):
         self.session = session
+        self.kind = kind  # "screen" or "board"
         self.lock = threading.Lock()
         self.seq = 1
         self.streams = 0
         self.closed_at: float | None = None
 
     def payload(self, tab_id: str) -> dict:
+        if self.kind == "board":
+            return {"tab": tab_id, "seq": self.seq, **self.session.payload()}
         return {"tab": tab_id, "seq": self.seq, "screen": self.session.screen()}
+
+    def state_json(self) -> str:
+        """What the tab shows, to compare before and after a change."""
+        if self.kind == "board":
+            return self.session.state()
+        return json.dumps(self.session.screen(), sort_keys=True)
+
+    def live(self) -> bool:
+        return self.session.live() if self.kind == "board" else bool(self.session.screen().get("live"))
+
+    def location(self) -> str:
+        return self.session.location() if self.kind == "board" else self.session.screen().get("location")
 
 
 class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False  # never share a port another program listens on
 
-    def __init__(self, state_dir: Path, port: int, session_factory: Callable[[], object]):
+    def __init__(self, state_dir: Path, port: int, session_factory: Callable[[], object],
+                 board_factory: Callable[[], object] | None = None):
         super().__init__((HOST, port), Handler)
         self.state_dir = Path(state_dir)
         self.port = self.server_address[1]
@@ -104,14 +134,15 @@ class DashboardServer(ThreadingHTTPServer):
         self.hosts = {f"{HOST}:{self.port}", f"localhost:{self.port}"}
         self.origins = {f"http://{h}" for h in self.hosts}
         self.session_factory = session_factory
+        self.board_factory = board_factory
         self.tabs: dict[str, Tab] = {}
         self.tabs_lock = threading.Lock()
         self.stop = threading.Event()
         self._closed = False
 
-    def tab(self, tab_id: str | None, create: bool) -> tuple[str, Tab] | None:
-        """The tab's session; a new one when `create` and the tab is unknown. Drops the sessions
-        whose stream closed long enough ago."""
+    def tab(self, tab_id: str | None, create: bool, kind: str = "screen") -> tuple[str, Tab] | None:
+        """The tab's session; a new one of `kind` when `create` and the tab is unknown (a known tab
+        keeps its kind). Drops the sessions whose stream closed long enough ago."""
         now = time.monotonic()
         with self.tabs_lock:
             for k in [k for k, t in self.tabs.items() if t.streams == 0 and t.closed_at is not None and now - t.closed_at > KEEP_SESSION]:
@@ -120,7 +151,10 @@ class DashboardServer(ThreadingHTTPServer):
                 return tab_id, self.tabs[tab_id]
             if not create:
                 return None
-        tab = Tab(self.session_factory())  # reads the run: outside the lock
+        if kind == "board" and self.board_factory is None:
+            return None
+        factory = self.board_factory if kind == "board" else self.session_factory
+        tab = Tab(factory(), kind)  # reads the run: outside the lock
         tab.closed_at = now
         new_id = secrets.token_urlsafe(9)
         with self.tabs_lock:
@@ -178,14 +212,37 @@ def factory_source(run_command: screens.Runner) -> Callable[[], dict]:
     return read
 
 
+def board_inputs_source(run_command: screens.Runner) -> Callable[[], dict]:
+    """What reads the board's slow inputs (the tracker's cards, the ship notes, the stack plan and the
+    project): `supersprint.py board --inputs` through the command runner. A command that fails, or
+    answers something other than JSON, is an error that says why."""
+
+    def read() -> dict:
+        code, out, err = run_command(["board", "--inputs"])
+        if code != 0:
+            raise RuntimeError((err or out).strip() or "`supersprint.py board --inputs` failed")
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"`supersprint.py board --inputs` did not answer JSON: {e}") from e
+        if not isinstance(data, dict):
+            raise RuntimeError("`supersprint.py board --inputs` did not answer JSON: not an object")
+        return data
+
+    return read
+
+
 def make_server(state_dir: Path, port: int = 0, session_factory: Callable[[], object] | None = None,
                 clock: Callable[[], int] = runmodel.clock,
-                run_command: screens.Runner | None = None) -> DashboardServer:
+                run_command: screens.Runner | None = None,
+                board_factory: Callable[[], object] | None = None) -> DashboardServer:
     """A dashboard server for the state folder, bound to 127.0.0.1:`port` (0: any free one), not
-    yet serving. Each browser tab gets its own session from `session_factory`; the default one runs
-    its actions' commands through `run_command`, and every tab shares one read of the factory view."""
+    yet serving. Each browser tab gets its own session from `session_factory`, or from
+    `board_factory` for a board tab; the default ones run their actions' commands through
+    `run_command`, and every tab shares one read of the factory view and one of the board's inputs."""
     state_dir = Path(state_dir)
-    return DashboardServer(state_dir, port, session_factory or sessions(state_dir, run_command, clock))
+    return DashboardServer(state_dir, port, session_factory or sessions(state_dir, run_command, clock),
+                           board_factory or board_sessions(state_dir, run_command, clock))
 
 
 def sessions(state_dir: Path, run_command: screens.Runner | None, clock: Callable[[], int] = runmodel.clock) -> Callable[[], screens.Session]:
@@ -194,6 +251,16 @@ def sessions(state_dir: Path, run_command: screens.Runner | None, clock: Callabl
     state_dir = Path(state_dir)
     feed = screens.FactoryFeed(factory_source(run_command), clock) if run_command else None
     return lambda: screens.Session(state_dir, clock, run_command, screens.RunReader(state_dir, factory=feed))
+
+
+def board_sessions(state_dir: Path, run_command: screens.Runner | None,
+                   clock: Callable[[], int] = runmodel.clock) -> Callable[[], boardview.BoardSession]:
+    """What makes a tab's board session over the state folder: its actions run through `run_command`,
+    and every session it makes shares one read of `board --inputs` (none without a command runner:
+    the board then shows the runs alone)."""
+    state_dir = Path(state_dir)
+    feed = screens.FactoryFeed(board_inputs_source(run_command), clock) if run_command else None
+    return lambda: boardview.BoardSession(state_dir, clock, run_command, screens.RunReader(state_dir), feed)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -280,7 +347,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._refuse(404, "Not found")
             return self._send(200, body, ctype)
         if path == "/events":
-            return self._events((query.get("tab") or [None])[0], (query.get("at") or [None])[0])
+            view = (query.get("view") or ["screen"])[0]
+            return self._events((query.get("tab") or [None])[0], (query.get("at") or [None])[0],
+                                "board" if view == "board" else "screen")
         self._refuse(404, "Not found")
 
     def do_HEAD(self):  # noqa: N802
@@ -306,12 +375,16 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length) or b"{}")
         except (ValueError, UnicodeDecodeError):
             return self._refuse(400, "Bad JSON")
-        if not isinstance(body, dict) or path not in ("/key", "/click", "/go", "/filter"):
+        if not isinstance(body, dict) or path not in ("/key", "/click", "/go", "/filter", "/act"):
             return self._refuse(404, "Not found")
         found = self.server.tab(str(body.get("tab") or ""), create=False)
         if found is None:
             return self._refuse(404, "Unknown tab")
         _, tab = found
+        if tab.kind == "board":
+            return self._board_post(tab, path, body)
+        if path == "/act":
+            return self._refuse(404, "Unknown tab")
         with tab.lock:
             before = json.dumps(tab.session.screen(), sort_keys=True)
             if path == "/key":
@@ -327,15 +400,46 @@ class Handler(BaseHTTPRequestHandler):
             answer = {"seq": tab.seq, "screen": tab.session.screen()}
         self._json(answer)
 
-    def _events(self, tab_id: str | None, at: str | None = None) -> None:
-        """The screen as a server-sent events stream: first now, then on every change, refreshed
-        every second while the run is live and every few seconds otherwise. `at` is the location in
-        the page's address: the tab shows it first."""
-        tab_id, tab = self.server.tab(tab_id, create=True)
+    def _board_post(self, tab: Tab, path: str, body: dict) -> None:
+        """A board tab's POST: `/go` moves its drawer, `/act` runs one of the board's actions by id."""
+        if path not in ("/go", "/act"):
+            return self._refuse(404, "Unknown tab")
+        if path == "/go":
+            with tab.lock:
+                before = tab.state_json()
+                tab.session.goto(str(body.get("at", "")))
+                if tab.state_json() != before:
+                    tab.seq += 1
+                answer = {"seq": tab.seq, **tab.session.payload()}
+            return self._json(answer)
+        action, tickets, given = body.get("action"), body.get("tickets"), body.get("input")
+        if not isinstance(action, str) or not action or len(action) > MAX_ID:
+            return self._refuse(400, "An action is named by its id")
+        if tickets is not None and not (isinstance(tickets, list) and len(tickets) <= MAX_TICKETS and all(
+                isinstance(t, str) and 0 < len(t) <= MAX_ID for t in tickets)):
+            return self._refuse(400, "Tickets are a short list of ticket ids")
+        if given not in (None, {}):
+            return self._refuse(400, "This action takes no input")
+        with tab.lock:  # only this tab's: a `run` may take minutes, and the other tabs go on
+            before = tab.state_json()
+            code, answer = tab.session.act(action, tickets or [], None)
+            if tab.state_json() != before:
+                tab.seq += 1
+            answer = {"seq": tab.seq, **answer}
+        self._json(answer, code)
+
+    def _events(self, tab_id: str | None, at: str | None = None, kind: str = "screen") -> None:
+        """The screen, or for a board tab the board, as a server-sent events stream: first now, then
+        on every change, refreshed every second while the run is live and every few seconds otherwise.
+        `at` is the location in the page's address: the tab shows it first."""
+        found = self.server.tab(tab_id, create=True, kind=kind)
+        if found is None:
+            return self._refuse(404, "Not found")
+        tab_id, tab = found
         with tab.lock:
             tab.streams += 1
             tab.closed_at = None
-            if at is not None and at != tab.session.screen().get("location"):
+            if at is not None and at != tab.location():
                 tab.session.goto(at)
                 tab.seq += 1
             first = tab.payload(tab_id)
@@ -343,7 +447,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._head(200, "text/event-stream; charset=utf-8", None, {"Connection": "close"})
             self._event(first)
-            while not self.server.stop.wait(LIVE_EVERY if tab.session.screen().get("live") else IDLE_EVERY):
+            while not self.server.stop.wait(LIVE_EVERY if tab.live() else IDLE_EVERY):
                 with tab.lock:
                     if tab.session.refresh():
                         tab.seq += 1

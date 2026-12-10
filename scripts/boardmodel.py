@@ -62,17 +62,20 @@ def latest_checks(run_dir: Path, tid: str) -> list[dict]:
 
 
 def gather(runs_dir: Path, now_ms: int, alive: Callable[[object], bool] | None = None,
-           git: Callable[[list[str]], tuple[int, str]] | None = None) -> tuple[list[dict], dict, dict]:
+           git: Callable[[list[str]], tuple[int, str]] | None = None, builder: runmodel.Builder | None = None,
+           detailer: runmodel.Detailer | None = None) -> tuple[list[dict], dict, dict]:
     """(snaps, checks, details) for `board()`: every run's snapshot, the newest last, and for each
-    ticket of the newest run that needs you its latest checks and its detail (runmodel.Detailer)."""
-    builder = runmodel.Builder(git)
+    ticket of the newest run that needs you its latest checks and its detail (runmodel.Detailer).
+    A long-lived reader passes its own `builder` and `detailer`, so a rebuild reuses what did not
+    change; without them each call starts afresh."""
+    builder = builder or runmodel.Builder(git)
     snaps = runmodel.snapshots(Path(runs_dir), now_ms, alive, builder)
     checks: dict[str, list[dict]] = {}
     details: dict[str, dict] = {}
     if snaps:
         newest = snaps[-1]
         run_dir = Path(runs_dir) / newest["runId"]
-        detailer = runmodel.Detailer(builder=builder)
+        detailer = detailer or runmodel.Detailer(builder=builder)
         for t in newest["tickets"]:
             if t["status"] != "needs-human":
                 continue
@@ -310,6 +313,35 @@ def board_action(a: screens.Action, c: screens.Context, enabled: bool) -> dict:
             "inputs": [dict(TICKETS_INPUT)] if a.id in ("start", "plan") else []}
 
 
+# --- a ticket's row and target: shared by the board and by running an action ---------------------
+
+def run_rows(newest: dict | None, notes: list[dict] | None) -> dict[str, dict]:
+    """The newest run's tickets by id, each as the board reads it: a needs-human ticket whose note a
+    person marked ready or shipped since that run (`mark`) reads as ready, because the note is newer."""
+    by_note = {str(n["id"]): n for n in notes or [] if n.get("id")}
+    rows = {}
+    for t in newest["tickets"] if newest else []:
+        n = by_note.get(t["id"], {})
+        if t["status"] == "needs-human" and n.get("status") in ("ready", "shipped") and n.get("run") == newest["runId"]:
+            t = {**t, "status": "ready", "why": ""}
+        rows[t["id"]] = t
+    return rows
+
+
+def ref_of(tid: str, by_card: dict[str, dict], rows: dict[str, dict]) -> str:
+    """A ticket's ref: the tracker's, else the run's, else the usual one for its id."""
+    return (by_card.get(tid) or {}).get("ref") or (rows.get(tid) or {}).get("ref") or ref_for(tid)
+
+
+def ticket_target(tid: str, needs_you: bool, rows: dict[str, dict], note: dict, ref: str) -> tuple[dict | None, set[str] | None]:
+    """(target, only) for the ticket actions of a ticket: its row of the newest run, or, when it
+    needs you from its ship note alone, a target made from the note, which only `mark-ready` takes."""
+    row = rows.get(tid)
+    if not needs_you or (row is not None and row["status"] == "needs-human"):
+        return row, None
+    return {"id": tid, "ref": ref, "status": "needs-human", "why": note_why(note)}, {"mark-ready"}
+
+
 # --- the board -------------------------------------------------------------------------------------
 
 def _job(s: dict) -> dict:
@@ -336,12 +368,7 @@ def board(cards: list[dict] | None, notes: list[dict] | None, stack: dict | None
     live = bool(newest) and newest["liveness"] in LIVE
     by_card = {str(c["id"]): c for c in cards}
     by_note = {str(n["id"]): n for n in notes}
-    rows = {}
-    for t in newest["tickets"] if newest else []:
-        n = by_note.get(t["id"], {})
-        if t["status"] == "needs-human" and n.get("status") in ("ready", "shipped") and n.get("run") == newest["runId"]:
-            t = {**t, "status": "ready", "why": ""}  # a person marked it since the run (`mark`): the note is newer
-        rows[t["id"]] = t
+    rows = run_rows(newest, notes)
     shipped_ids = {i for i, n in by_note.items() if n.get("status") == "shipped"}
 
     # The columns: the tracker, then the ship notes, then the newest run; later rules win.
@@ -402,7 +429,7 @@ def board(cards: list[dict] | None, notes: list[dict] | None, stack: dict | None
         ship_stacks.append({"id": f"stack-{i + 1}", "base": anchor, "tickets": out})
 
     def ref(tid: str) -> str:
-        return (by_card.get(tid) or {}).get("ref") or (rows.get(tid) or {}).get("ref") or ref_for(tid)
+        return ref_of(tid, by_card, rows)
 
     # What needs a person.
     attention, att_of = [], {}
@@ -416,10 +443,7 @@ def board(cards: list[dict] | None, notes: list[dict] | None, stack: dict | None
         title, detail = attention_text(kind, ref(tid), why, got, found)
         ends = [s["endMs"] for s in (row or {}).get("steps", []) if s.get("endMs")]
         since = max(ends) if ends else parse_ms(note.get("updated")) or (newest["lastChangeMs"] if newest else now_ms)
-        if row:
-            acts = ticket_actions(newest, row)
-        else:  # a note alone: marking it ready is all that needs no run
-            acts = ticket_actions(newest, {"id": tid, "ref": ref(tid), "status": "needs-human", "why": why}, {"mark-ready"})
+        acts = ticket_actions(newest, *ticket_target(tid, True, rows, note, ref(tid)))  # a note alone: only mark-ready
         item = {"id": f"att-{tid}", "ticketId": tid, "jobId": newest["runId"] if row else None, "kind": kind,
                 "title": title, "detail": detail, "sinceMs": since, "actions": acts}
         attention.append(item)
@@ -477,7 +501,7 @@ def board(cards: list[dict] | None, notes: list[dict] | None, stack: dict | None
         if tid in att_of:
             t["actions"] = next(a["actions"] for a in attention if a["ticketId"] == tid)
         elif row:
-            t["actions"] = ticket_actions(newest, row)
+            t["actions"] = ticket_actions(newest, *ticket_target(tid, False, rows, note, ref(tid)))
         handoff = note_handoff(note) if note else None
         if handoff:
             t["handoff"] = handoff
@@ -546,3 +570,53 @@ def board(cards: list[dict] | None, notes: list[dict] | None, stack: dict | None
         "history": history,
         "errors": [],
     }
+
+
+# --- running an action: what a request may run ----------------------------------------------------
+
+def action_context(b: dict, inputs: dict, snap: dict | None, action_id: str,
+                   tickets: list[str] | None) -> tuple[screens.Action, screens.Context] | str:
+    """The action `action_id` and the context it runs in, from the board `b` just built, the inputs it
+    was built from (`cards` and `notes`) and the newest run's snapshot; or, as a string, why it can't
+    run. It runs only when the board offers it for those tickets: a board action on the ready tickets
+    (all of them by default) or on the run, a ticket action on exactly one ticket whose card lists it.
+    Ticket ids come back from the board's own tickets, never from the request."""
+    action = next((a for a in screens.ACTIONS if a.id == action_id), None)
+    offered = next((x for x in b.get("actions") or [] if x.get("id") == action_id), None)
+    if action is None or offered is None:
+        return f"There is no action “{action_id}”."
+    if not offered.get("enabled"):
+        return offered.get("reason") or "That can't run now."
+    asked = list(dict.fromkeys(tickets or []))
+    on_board = {t["id"]: t for t in b.get("tickets") or []}
+    missing = [t for t in asked if t not in on_board]
+    if missing:
+        return f"{missing[0]} is not on the board."
+    by_card = {str(c["id"]): c for c in inputs.get("cards") or [] if c.get("id")}
+    rows = run_rows(snap, inputs.get("notes"))
+    ref = lambda tid: ref_of(tid, by_card, rows)  # noqa: E731
+    if action.screens == screens.BOARD:
+        ready = [t["id"] for t in b["tickets"] if t["column"] == "ready"]
+        not_ready = [t for t in asked if t not in ready]
+        if not_ready:
+            return f"{ref(not_ready[0])} is not ready."
+        chosen = [t for t in ready if t in asked] if asked else ready
+        c = _context(action, snap, None, chosen, " ".join(ref(t) for t in chosen))
+    elif not action.on_ticket:
+        if asked:
+            return "This action takes no tickets."
+        c = screens.Context("run", snap, None)
+    else:
+        if len(asked) != 1:
+            return "Pick one ticket."
+        tid = asked[0]
+        if action_id not in on_board[tid].get("actions", []):
+            return action.why_not(screens.Context("run", snap, None)) if action.why_not else "That can't run on this ticket."
+        note = next((n for n in inputs.get("notes") or [] if str(n.get("id")) == tid), {})
+        target, only = ticket_target(tid, on_board[tid]["column"] == "needs-you", rows, note, ref(tid))
+        if only is not None and action_id not in only:
+            return action.why_not(screens.Context("run", snap, target)) if action.why_not else "That can't run on this ticket."
+        c = screens.Context("run", snap, target)
+    if not action.applies(c):
+        return action.why_not(c) if action.why_not else "That can't run now."
+    return action, c
