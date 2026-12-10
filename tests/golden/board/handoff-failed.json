@@ -1,0 +1,478 @@
+{
+  "shape": "board-1",
+  "nowMs": 1793101500000,
+  "project": {
+    "name": "acme-app",
+    "repo": "acme/app",
+    "base": "origin/main",
+    "sprint": {
+      "name": "Sprint 4",
+      "start": "2026-10-26",
+      "end": "2026-11-06",
+      "goal": "Runs load fast enough to browse a year of them."
+    },
+    "checks": [
+      "python3 -m unittest discover -s tests"
+    ]
+  },
+  "glance": {
+    "state": "finished",
+    "headline": "Run finished · 1 ready to ship, 1 needs you",
+    "progress": {
+      "done": 8,
+      "total": 8
+    },
+    "needsYou": 1,
+    "etaMs": null,
+    "jobId": "20261027-113232"
+  },
+  "tickets": [
+    {
+      "id": "826",
+      "title": "Export runs",
+      "labels": [],
+      "blockedBy": [],
+      "risk": "normal",
+      "description": "",
+      "column": "ready",
+      "statusLine": "Deferred · overlaps #824 on runs.ts",
+      "actions": [],
+      "attention": null,
+      "run": {
+        "jobId": "20261027-113232",
+        "phase": "done",
+        "stage": "done",
+        "pipeline": {
+          "plan": "todo",
+          "build": "todo",
+          "review": "todo",
+          "handoff": "todo"
+        },
+        "rounds": 0,
+        "startedMs": null,
+        "agents": [],
+        "steps": [],
+        "diff": null
+      },
+      "findings": [],
+      "pr": null
+    },
+    {
+      "id": "827",
+      "title": "Archive runs",
+      "labels": [],
+      "blockedBy": [
+        "824"
+      ],
+      "risk": "normal",
+      "description": "",
+      "column": "ready",
+      "statusLine": "Deferred · waits on #824, which did not finish ready",
+      "actions": [],
+      "attention": null,
+      "run": {
+        "jobId": "20261027-113232",
+        "phase": "done",
+        "stage": "done",
+        "pipeline": {
+          "plan": "todo",
+          "build": "todo",
+          "review": "todo",
+          "handoff": "todo"
+        },
+        "rounds": 0,
+        "startedMs": 1793100820000,
+        "agents": [],
+        "steps": [
+          {
+            "name": "waited",
+            "state": "done",
+            "startMs": 1793100820000,
+            "endMs": 1793101200000,
+            "note": "#824"
+          }
+        ],
+        "diff": null
+      },
+      "findings": [],
+      "pr": null
+    },
+    {
+      "id": "900",
+      "title": "Show run sizes",
+      "labels": [],
+      "blockedBy": [],
+      "risk": "normal",
+      "description": "",
+      "column": "ready",
+      "statusLine": "",
+      "actions": [],
+      "attention": null,
+      "run": null,
+      "findings": [],
+      "pr": null
+    },
+    {
+      "id": "824",
+      "title": "Show runs without reading their payload",
+      "labels": [
+        "api"
+      ],
+      "blockedBy": [],
+      "risk": "normal",
+      "description": "",
+      "column": "needs-you",
+      "statusLine": "#824 handoff failed",
+      "actions": [
+        "retry-handoff",
+        "mark-ready"
+      ],
+      "attention": {
+        "kind": "handoff-failed",
+        "sinceMs": 1793101200000,
+        "text": "The handoff step failed twice; `supersprint.py run --resume 20261027-113232` tries only the handoff again."
+      },
+      "run": {
+        "jobId": "20261027-113232",
+        "phase": "done",
+        "stage": "done",
+        "pipeline": {
+          "plan": "done",
+          "build": "done",
+          "review": "done",
+          "handoff": "failed"
+        },
+        "rounds": 1,
+        "startedMs": 1793100752000,
+        "agents": [],
+        "steps": [
+          {
+            "name": "plan",
+            "state": "done",
+            "startMs": 1793100752000,
+            "endMs": 1793100820000,
+            "result": "3 files",
+            "tokens": 21000,
+            "costUsd": 0.05
+          },
+          {
+            "name": "implement",
+            "state": "done",
+            "startMs": 1793100821000,
+            "endMs": 1793101080000,
+            "tokens": 40000,
+            "costUsd": 0.25
+          },
+          {
+            "name": "review",
+            "state": "done",
+            "startMs": 1793101198000,
+            "endMs": 1793101199000,
+            "marks": {
+              "done": 3,
+              "total": 3
+            }
+          },
+          {
+            "name": "handoff",
+            "state": "failed",
+            "startMs": 1793101200000,
+            "endMs": 1793101200000,
+            "reason": "claude exited 1: overloaded"
+          }
+        ],
+        "diff": null
+      },
+      "findings": [],
+      "pr": null
+    },
+    {
+      "id": "825",
+      "title": "Filter runs",
+      "labels": [],
+      "blockedBy": [],
+      "risk": "normal",
+      "description": "",
+      "column": "to-ship",
+      "statusLine": "Stack 1 of 1 · on main",
+      "actions": [],
+      "attention": null,
+      "run": {
+        "jobId": "20261027-113232",
+        "phase": "done",
+        "stage": "done",
+        "pipeline": {
+          "plan": "done",
+          "build": "done",
+          "review": "done",
+          "handoff": "done"
+        },
+        "rounds": 0,
+        "startedMs": 1793100821000,
+        "agents": [],
+        "steps": [
+          {
+            "name": "implement",
+            "state": "done",
+            "startMs": 1793100821000,
+            "endMs": 1793100960000,
+            "tokens": 1000
+          },
+          {
+            "name": "review",
+            "state": "done",
+            "startMs": 1793100961000,
+            "endMs": 1793101050000,
+            "marks": {
+              "done": 2,
+              "total": 2
+            },
+            "result": "1 major, 2 minor"
+          }
+        ],
+        "diff": null
+      },
+      "findings": [],
+      "pr": null,
+      "handoff": {
+        "commitMessage": "feat: filter the runs list",
+        "prTitle": "Filter runs",
+        "prChanges": [
+          "A filter box above the runs list."
+        ]
+      }
+    },
+    {
+      "id": "830",
+      "title": "Paginate the runs list",
+      "labels": [],
+      "blockedBy": [],
+      "risk": "normal",
+      "description": "",
+      "column": "shipped",
+      "statusLine": "PR #12 · merged",
+      "actions": [],
+      "attention": null,
+      "run": null,
+      "findings": [],
+      "pr": {
+        "number": 12,
+        "title": "Paginate the runs list",
+        "state": "merged",
+        "branch": "feat/830"
+      },
+      "handoff": {
+        "commitMessage": "feat: paginate the runs list",
+        "prTitle": "Paginate the runs list",
+        "prChanges": [
+          "Runs load 50 at a time."
+        ]
+      }
+    }
+  ],
+  "attention": [
+    {
+      "id": "att-824",
+      "ticketId": "824",
+      "jobId": "20261027-113232",
+      "kind": "handoff-failed",
+      "title": "#824 handoff failed",
+      "detail": "The handoff step failed twice; `supersprint.py run --resume 20261027-113232` tries only the handoff again.",
+      "sinceMs": 1793101200000,
+      "actions": [
+        "retry-handoff",
+        "mark-ready"
+      ]
+    }
+  ],
+  "jobs": [
+    {
+      "id": "20261027-113232",
+      "kind": "sprint",
+      "title": "Sprint run · 4 tickets",
+      "state": "finished",
+      "startedMs": 1793100752000,
+      "finishedMs": 1793101200000,
+      "progress": {
+        "done": 8,
+        "total": 8
+      },
+      "needsYou": 1,
+      "ticketIds": [
+        "824",
+        "825",
+        "826",
+        "827"
+      ],
+      "phases": [
+        {
+          "name": "Plan",
+          "done": 4,
+          "total": 4
+        },
+        {
+          "name": "Build",
+          "done": 2,
+          "total": 2
+        },
+        {
+          "name": "Review",
+          "done": 2,
+          "total": 2
+        },
+        {
+          "name": "Handoff",
+          "done": 2,
+          "total": 2
+        }
+      ],
+      "usage": {
+        "tokens": 62000,
+        "costUsd": 0.3
+      },
+      "log": [
+        "11:39:58 #824 review-correctness (codex)",
+        "11:40:00 #824 handoff failed: claude exited 1: overloaded",
+        "11:40:00 #824 handoff2 failed: claude exited 1: overloaded",
+        "11:40:00 run 20261027-113232 finished"
+      ],
+      "output": {
+        "ready": [
+          "825"
+        ],
+        "needsYou": [
+          "824"
+        ],
+        "deferred": [
+          "826",
+          "827"
+        ]
+      }
+    }
+  ],
+  "ship": {
+    "canShip": true,
+    "stacks": [
+      {
+        "id": "stack-1",
+        "base": "main",
+        "tickets": [
+          {
+            "id": "825",
+            "branch": "feat/825",
+            "commit": "c825aaa",
+            "below": null
+          }
+        ]
+      }
+    ]
+  },
+  "drafts": [],
+  "actions": [
+    {
+      "id": "stop-run",
+      "label": "Stop the run",
+      "scope": "board",
+      "enabled": false,
+      "reason": "Nothing is running.",
+      "confirm": "Stop the run? Agents stop now; every ticket can be resumed later.",
+      "inputs": []
+    },
+    {
+      "id": "stop-ticket",
+      "label": "Stop the ticket",
+      "scope": "ticket",
+      "enabled": false,
+      "reason": "Only a ticket of a live run can be stopped.",
+      "confirm": "Stop the ticket? Its agents stop now; it can be resumed later.",
+      "inputs": []
+    },
+    {
+      "id": "resume",
+      "label": "Resume",
+      "scope": "board",
+      "enabled": false,
+      "reason": "Only a stopped run can be resumed.",
+      "confirm": "Resume 20261027-113232? Its unfinished tickets carry on where they stopped.",
+      "inputs": []
+    },
+    {
+      "id": "build",
+      "label": "Build the plans",
+      "scope": "board",
+      "enabled": false,
+      "reason": "Only a finished plan-only run can be built.",
+      "confirm": "Build the plans of 20261027-113232? Each planned ticket goes on to be built and reviewed.",
+      "inputs": []
+    },
+    {
+      "id": "retry-handoff",
+      "label": "Retry handoff the ticket",
+      "scope": "ticket",
+      "enabled": true,
+      "reason": null,
+      "confirm": "Retry the handoff of the ticket? Only its handoff runs again.",
+      "inputs": []
+    },
+    {
+      "id": "mark-ready",
+      "label": "Mark the ticket ready",
+      "scope": "ticket",
+      "enabled": true,
+      "reason": null,
+      "confirm": "Mark the ticket ready? Ship takes it as it is.",
+      "inputs": []
+    },
+    {
+      "id": "start",
+      "label": "Start #826 #827 #900",
+      "scope": "board",
+      "enabled": true,
+      "reason": null,
+      "confirm": "Start #826 #827 #900? Agents plan, build, review and hand them off.",
+      "inputs": [
+        {
+          "name": "tickets",
+          "kind": "ticket-ids",
+          "default": "column:ready"
+        }
+      ]
+    },
+    {
+      "id": "plan",
+      "label": "Plan #826 #827 #900",
+      "scope": "board",
+      "enabled": true,
+      "reason": null,
+      "confirm": "Plan #826 #827 #900 without building? You can build the plans later.",
+      "inputs": [
+        {
+          "name": "tickets",
+          "kind": "ticket-ids",
+          "default": "column:ready"
+        }
+      ]
+    }
+  ],
+  "history": [
+    {
+      "id": "20261027-113232",
+      "outcome": "finished",
+      "startedMs": 1793100752000,
+      "durationMs": 448000,
+      "costUsd": 0.3,
+      "tickets": [
+        "824",
+        "825",
+        "826",
+        "827"
+      ],
+      "ready": 1,
+      "needsYou": 1,
+      "kind": "sprint",
+      "title": "Sprint run · 4 tickets",
+      "finishedMs": 1793101200000
+    }
+  ],
+  "errors": []
+}

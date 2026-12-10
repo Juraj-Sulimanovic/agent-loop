@@ -160,6 +160,16 @@ def detail_case(name: str) -> dict:
     return {**raw, "run": apply(load_case(raw["case"]), raw["overlay"])}
 
 
+def board_case(name: str) -> dict:
+    """A case of tests/fixtures/boards/: the CLI's output the board reads (`cards` from `tickets
+    --board`, `notes` from `handoffs`, `stack` from `stack plan`), the `project`, and in `run` the run
+    case it names with its overlay applied; a case without one (`"case": null`) has no runs, and
+    its own `now`."""
+    raw = json.loads((FIXTURES / "boards" / f"{name}.json").read_text())
+    run = apply(load_case(raw["case"]), raw.get("overlay") or {}) if raw.get("case") else None
+    return {**raw, "run": run}
+
+
 def _write(path: Path, text: str, when) -> None:
     path.write_text(text)
     t = ms(when) * 1_000_000

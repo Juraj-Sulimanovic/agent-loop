@@ -1,0 +1,87 @@
+{
+  "about": "the runner died mid-build: one stopped item to resume, and the unfinished tickets keep their tracker column",
+  "case": "stopped",
+  "overlay": {},
+  "cards": [
+    {
+      "id": "824",
+      "ref": "#824",
+      "name": "Show runs without reading their payload",
+      "url": "https://example.com/c/824",
+      "list": "In Progress",
+      "stage": "doing",
+      "labels": [],
+      "desc": "",
+      "blockers": []
+    },
+    {
+      "id": "825",
+      "ref": "#825",
+      "name": "Filter runs",
+      "url": "https://example.com/c/825",
+      "list": "In Progress",
+      "stage": "doing",
+      "labels": [],
+      "desc": "",
+      "blockers": []
+    },
+    {
+      "id": "827",
+      "ref": "#827",
+      "name": "Archive runs",
+      "url": "https://example.com/c/827",
+      "list": "Sprint Backlog",
+      "stage": "ready",
+      "labels": [],
+      "desc": "",
+      "blockers": [
+        "824"
+      ],
+      "status": "blocked",
+      "reason": "waiting on #824"
+    },
+    {
+      "id": "900",
+      "ref": "#900",
+      "name": "Show run sizes",
+      "url": "https://example.com/c/900",
+      "list": "Sprint Backlog",
+      "stage": "ready",
+      "labels": [],
+      "desc": "",
+      "blockers": [],
+      "status": "ready",
+      "reason": ""
+    }
+  ],
+  "notes": [
+    {
+      "id": "825",
+      "title": "Filter runs",
+      "status": "ready",
+      "branch": "feat/825",
+      "base": "main",
+      "updated": "2026-10-27T11:36:30",
+      "run": "20261027-113232",
+      "risk": "normal",
+      "body": "## Summary\nDone.\n\n## Decisions\n- None\n\n## Follow-ups\n- None\n\n## Commit message\nfeat: filter the runs list\n\n## PR title\nFilter runs\n\n## PR changes\n- A filter box above the runs list.\n"
+    }
+  ],
+  "stack": {
+    "stacks": []
+  },
+  "project": {
+    "name": "acme-app",
+    "repo": "acme/app",
+    "base": "origin/main",
+    "sprint": {
+      "name": "Sprint 4",
+      "start": "2026-10-26",
+      "end": "2026-11-06",
+      "goal": "Runs load fast enough to browse a year of them."
+    },
+    "checks": [
+      "python3 -m unittest discover -s tests"
+    ]
+  }
+}

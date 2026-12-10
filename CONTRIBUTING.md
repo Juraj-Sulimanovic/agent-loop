@@ -43,6 +43,17 @@ from the cases in `tests/fixtures/details/`, and written again with `UPDATE_GOLD
 unittest tests.test_detail`. `scripts/supersprint.py`
 is the CLI the skills call; `scripts/stacking.py` builds the pull request stacks for the ship skill.
 
+`scripts/boardmodel.py` is the board model: what the dashboard's board shows, as one piece of data
+(shape `board-1`), which `supersprint.py board` prints. Its `board()` is a pure function of the
+tracker's cards (`tickets --board`), the ship notes, the stack plan and the runs' snapshots, plus the
+latest checks and the detail of the newest run's tickets that need you; `gather()` is the only part
+that reads run folders, through the run model. It works out the columns, each card's pipeline dots
+and status line, the job strip, what needs a person, and the actions, which come from `screens.ACTIONS`
+(each action's `sentence` and `why_not` give the question it asks and why it can't run). The card
+wording lives there, so every view of the board says the same. Its golden files are
+`tests/golden/board/`, built from the cases in `tests/fixtures/boards/` (each names a run case and the
+CLI output beside it), and written again with `UPDATE_GOLDEN=1 python3 -m unittest tests.test_board`.
+
 `scripts/screens.py` is the screen model: the panel's screens as plain data (rows of cells with
 tones, bars, drop priorities and blocks of long text), behind a `Session` that takes keys, clicks
 and locations and refreshes; what is open (a ticket, then one of its agents) is a location the page

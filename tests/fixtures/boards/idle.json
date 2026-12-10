@@ -1,0 +1,126 @@
+{
+  "about": "no run yet: ready tickets (one waits on another), a backlog whose blocker has shipped, shipped tickets from the tracker and the notes",
+  "case": null,
+  "now": "2026-10-27T09:00:00",
+  "cards": [
+    {
+      "id": "900",
+      "ref": "#900",
+      "name": "Show run sizes",
+      "url": "https://example.com/c/900",
+      "list": "Sprint Backlog",
+      "stage": "ready",
+      "labels": [
+        "runs"
+      ],
+      "desc": "## Why\nBig runs are slow to open.",
+      "blockers": [],
+      "status": "ready",
+      "reason": ""
+    },
+    {
+      "id": "901",
+      "ref": "#901",
+      "name": "Warn on huge runs",
+      "url": "https://example.com/c/901",
+      "list": "Sprint Backlog",
+      "stage": "ready",
+      "labels": [],
+      "desc": "",
+      "blockers": [
+        "900"
+      ],
+      "status": "blocked",
+      "reason": "waiting on #900"
+    },
+    {
+      "id": "902",
+      "ref": "#902",
+      "name": "Archive old runs",
+      "url": "https://example.com/c/902",
+      "list": "Icebox",
+      "stage": "backlog",
+      "labels": [],
+      "desc": "Move runs older than 90 days.",
+      "blockers": []
+    },
+    {
+      "id": "903",
+      "ref": "#903",
+      "name": "Search runs",
+      "url": "https://example.com/c/903",
+      "list": "Icebox",
+      "stage": "backlog",
+      "labels": [],
+      "desc": "",
+      "blockers": [
+        "830"
+      ]
+    },
+    {
+      "id": "831",
+      "ref": "#831",
+      "name": "Sort runs by size",
+      "url": "https://example.com/c/831",
+      "list": "Code Review",
+      "stage": "review",
+      "labels": [],
+      "desc": "",
+      "blockers": []
+    },
+    {
+      "id": "830",
+      "ref": "#830",
+      "name": "Paginate the runs list",
+      "url": "https://example.com/c/830",
+      "list": "Done",
+      "stage": "done",
+      "labels": [],
+      "desc": "",
+      "blockers": []
+    }
+  ],
+  "notes": [
+    {
+      "id": "830",
+      "title": "Paginate the runs list",
+      "status": "shipped",
+      "branch": "feat/830",
+      "base": "main",
+      "updated": "2026-10-26T16:00:00",
+      "run": "20261027-113232",
+      "risk": "normal",
+      "pr": "https://github.com/acme/app/pull/12",
+      "body": "## Summary\nDone.\n\n## Decisions\n- None\n\n## Follow-ups\n- None\n\n## Commit message\nfeat: paginate the runs list\n\n## PR title\nPaginate the runs list\n\n## PR changes\n- Runs load 50 at a time.\n"
+    },
+    {
+      "id": "829",
+      "title": "Cache run headers",
+      "status": "shipped",
+      "branch": "feat/829",
+      "base": "main",
+      "updated": "2026-10-25T12:00:00",
+      "run": "20261027-113232",
+      "risk": "normal",
+      "pr": "https://github.com/acme/app/pull/11",
+      "body": ""
+    }
+  ],
+  "stack": {
+    "stacks": []
+  },
+  "project": {
+    "name": "acme-app",
+    "repo": "acme/app",
+    "base": "origin/main",
+    "sprint": {
+      "name": null,
+      "start": null,
+      "end": null,
+      "goal": null
+    },
+    "checks": [
+      "python3 -m unittest discover -s tests"
+    ]
+  }
+}

@@ -32,6 +32,7 @@ Commands:
     show-config                     the resolved config plus root and dir (JSON)
     brief [--hook] [--json]         the project brief (--hook: SessionStart JSON, silent outside a project)
     tickets [ID ...] [--all]        ticket objects as JSON (default: the ready ones)
+    tickets --board                 every card on the tracker, with its column (the board's input)
     prepare ID [ID ...] [--force]   internal, for debugging: create or reuse each ticket's worktree
                                     and run setup (--force: also for blocked tickets)
     run [ID ...] [--plan] [--force] [--detach] [--resume RUN [--build]]
@@ -42,6 +43,7 @@ Commands:
                                     and the run stays resumable (`run --resume`)
     status [RUN] [--json]           where a run is (default: the latest)
     factory [--json]                the board, past runs and the ship list as JSON
+    board [--json]                  the board-1 data for the dashboard
     serve [--port N] [--no-open] [--detach] [--stop]
                                     the live dashboard in the browser, served from this machine only;
                                     a second serve opens the one running; --stop ends it
@@ -700,27 +702,32 @@ def stack_top(p: Project, s: Snapshot, blockers: list[str]) -> tuple[dict | None
     return None, list({c[-1]["number"]: c[-1] for c in chains}.values())
 
 
-def classify(p: Project, s: Snapshot, card: dict, running: set[str] | frozenset[str] = frozenset()) -> dict:
-    """One ticket object: what it is, whether an agent may start it, and on which base.
-
-    `running` are the tickets a run has prepared. A blocker among them needs no pull request: the
-    ticket waits for it in that run (`waitFor`) and is moved onto its commit then."""
-    tcfg = p.config["tracker"]
+def open_blockers_of(p: Project, s: Snapshot, card: dict) -> list[str]:
+    """The card's blockers that are still open: not done, closed or merged, and not a dead reference."""
     cards = s.by_id()
-    done = set(tcfg["done"])
+    done = set(p.config["tracker"]["done"])
     merged_ids = s.merged_ids()
-    cid = card["id"]
-    by_label = {k.lower(): v for k, v in p.config["typeByLabel"].items()}
-    kind = next((by_label[lab.lower()] for lab in card["labels"] if lab.lower() in by_label), p.config["defaultType"])
-
-    open_blockers = []
+    found = []
     for b in card["blockers"]:
         other = cards.get(b)
         if b in s.board.resolved or b in merged_ids or (other and other["status"] in done):
             continue
         if other is None and b not in s.board.open_elsewhere:
             continue  # a dead reference blocks nothing; the brief flags it
-        open_blockers.append(b)
+        found.append(b)
+    return found
+
+
+def classify(p: Project, s: Snapshot, card: dict, running: set[str] | frozenset[str] = frozenset()) -> dict:
+    """One ticket object: what it is, whether an agent may start it, and on which base.
+
+    `running` are the tickets a run has prepared. A blocker among them needs no pull request: the
+    ticket waits for it in that run (`waitFor`) and is moved onto its commit then."""
+    cid = card["id"]
+    by_label = {k.lower(): v for k, v in p.config["typeByLabel"].items()}
+    kind = next((by_label[lab.lower()] for lab in card["labels"] if lab.lower() in by_label), p.config["defaultType"])
+
+    open_blockers = open_blockers_of(p, s, card)
 
     base, status, reason = p.config["base"], "ready", ""
     waiting_for: list[str] = []
@@ -1222,12 +1229,36 @@ def cmd_tickets(a) -> None:
         if missing:
             raise SystemExit("Not on the board: " + ", ".join(s.tracker.ref(i) for i in missing))
         picked = [classify(p, s, by[i]) for i in ids]
+    elif a.board:
+        picked = [board_card(p, s, c) for c in s.board.cards]
     else:
         ready = p.config["tracker"]["columns"]["ready"]
         picked = [classify(p, s, c) for c in s.board.cards if c["status"] == ready]
         if not a.all:
             picked = [t for t in picked if t["status"] == "ready"]
     print(json.dumps(picked, indent=2))
+
+
+def stage_of(p: Project, list_name: str) -> str:
+    """Where a tracker list sits on the board: one of the configured columns (ready, doing, review),
+    done, or backlog for any other list."""
+    tcfg = p.config["tracker"]
+    for key in ("ready", "doing", "review"):
+        if tcfg["columns"].get(key) and tcfg["columns"][key] == list_name:
+            return key
+    return "done" if list_name in tcfg["done"] else "backlog"
+
+
+def board_card(p: Project, s: Snapshot, card: dict) -> dict:
+    """A card of `tickets --board`: {id, ref, name, url, list, stage, labels, desc, blockers}, with
+    `blockers` the open ones; a ready-column card also has classify's status and reason."""
+    stage = stage_of(p, card["status"])
+    out = {"id": card["id"], "ref": s.tracker.ref(card["id"]), "name": card["name"], "url": card["url"],
+           "list": card["status"], "stage": stage, "labels": card["labels"], "desc": card["desc"]}
+    if stage == "ready":
+        t = classify(p, s, card)
+        return {**out, "blockers": t["blockers"], "status": t["status"], "reason": t["reason"]}
+    return {**out, "blockers": open_blockers_of(p, s, card)}
 
 
 def run_setup(p: Project, wt: Path) -> list[dict]:
@@ -1725,18 +1756,16 @@ def cmd_snapshot(a) -> None:
         print(json.dumps(snap, indent=2))
 
 
-FACTORY_PART_TIMEOUT = 30
+FACTORY_PART_TIMEOUT = 30  # seconds for each CLI call the factory and board views make: the tracker, gh
 # What `tickets --all` and `stack plan` exit with when there is simply nothing: an empty part, not an error.
-FACTORY_EMPTY = {"The board has no tickets.": [], "No ready tickets to ship.": {"stacks": []}}  # seconds for each CLI call the factory view makes: the tracker, gh
+FACTORY_EMPTY = {"The board has no tickets.": [], "No ready tickets to ship.": {"stacks": []}}
 
 
-def cmd_factory(a) -> None:
-    """The factory view as JSON (runmodel.factory): the board, past runs and the ship list. The board
-    and the ship list come from this CLI's own `tickets --all`, `handoffs` and `stack plan`, run side
-    by side; one that fails or takes too long leaves its part empty and is named in `errors`."""
-    import runmodel
+def cli_parts(p: Project, argvs: list[list[str]]) -> list[tuple[object, str | None]]:
+    """This CLI's own commands, run side by side: (the JSON each printed, None) or (None, why it
+    failed). One that fails or takes too long only loses its own part; one that says there is
+    simply nothing (FACTORY_EMPTY) gives an empty part."""
     from concurrent.futures import ThreadPoolExecutor
-    p = require_project(a.config)
     base = [sys.executable, str(Path(__file__).resolve()), "--config", str(p.dir / "config.json")]
 
     def part(argv: list[str]):
@@ -1757,20 +1786,69 @@ def cmd_factory(a) -> None:
         except ValueError:
             return None, f"`{' '.join(argv)}`: not JSON"
 
-    with ThreadPoolExecutor(3) as pool:
-        tickets, notes, stack = pool.map(part, (["tickets", "--all"], ["handoffs"], ["stack", "plan"]))
+    with ThreadPoolExecutor(len(argvs)) as pool:
+        return list(pool.map(part, argvs))
+
+
+def print_json(data) -> None:
+    try:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    except UnicodeEncodeError:  # a stdout that is not UTF-8: the same JSON, escaped
+        print(json.dumps(data, indent=2))
+
+
+def cmd_factory(a) -> None:
+    """The factory view as JSON (runmodel.factory): the board, past runs and the ship list. The board
+    and the ship list come from this CLI's own `tickets --all`, `handoffs` and `stack plan`, run side
+    by side; one that fails or takes too long leaves its part empty and is named in `errors`."""
+    import runmodel
+    p = require_project(a.config)
+    tickets, notes, stack = cli_parts(p, [["tickets", "--all"], ["handoffs"], ["stack", "plan"]])
     now = runmodel.clock()
-    d = runs_dir(p)
-    snaps = []
-    for run_id in runmodel.runs(d):
-        snap = runmodel.read(d / run_id, now)
-        if snap is not None:
-            snaps.append({**snap, "runId": run_id})  # the folder's name: what a location opens
+    snaps = runmodel.snapshots(runs_dir(p), now)
     out = runmodel.factory(tickets[0] if isinstance(tickets[0], list) else None,
                            notes[0] if isinstance(notes[0], list) else None,
                            stack[0] if isinstance(stack[0], dict) else None, snaps, now)
     out["errors"] = [e for _, e in (tickets, notes, stack) if e]
     print(json.dumps(out, indent=2, ensure_ascii=False))
+
+
+SPRINT_LINE = re.compile(r"^\*\*Sprint:\*\*\s*(.+?)\s*\((\d{4}-\d\d-\d\d)\s+to\s+(\d{4}-\d\d-\d\d)\)\s*$", re.M)
+GOAL_LINE = re.compile(r"^\*\*Goal:\*\*\s*(.+?)\s*$", re.M)
+
+
+def sprint_of(p: Project) -> dict:
+    """The sprint sprint.md names: {name, start, end, goal}, each null when it says nothing (or is
+    still the template)."""
+    text = read_capped(p.dir / "sprint.md", 100_000, optional=True)
+    m, goal = SPRINT_LINE.search(text), GOAL_LINE.search(text)
+    name = m.group(1) if m else None
+    return {"name": (f"Sprint {name}" if name and name.isdigit() else name),
+            "start": m.group(2) if m else None, "end": m.group(3) if m else None,
+            "goal": goal.group(1) if goal else None}
+
+
+def cmd_board(a) -> None:
+    """The board as JSON (boardmodel, shape board-1): what the dashboard's board draws. The tracker's
+    cards, the ship notes and the stack plan come from this CLI's own `tickets --board`, `handoffs`
+    and `stack plan`, run side by side; one that fails leaves its part empty and is named in
+    `errors`. The runs are read from their folders, with the checks and review rounds of the newest
+    run's tickets that need you."""
+    import boardmodel
+    import runmodel
+    p = require_project(a.config)
+    cards, notes, stack = cli_parts(p, [["tickets", "--board"], ["handoffs"], ["stack", "plan"]])
+    now = runmodel.clock()
+    snaps, checks, details = boardmodel.gather(runs_dir(p), now)
+    cfg = p.config
+    project = {"name": cfg["name"] or p.repo_name, "repo": cfg["repo"], "base": cfg["base"],
+               "sprint": sprint_of(p), "checks": list(cfg["checks"])}
+    out = boardmodel.board(cards[0] if isinstance(cards[0], list) else None,
+                           notes[0] if isinstance(notes[0], list) else None,
+                           stack[0] if isinstance(stack[0], dict) else None,
+                           snaps, checks, details, project, now)
+    out["errors"] = [e for _, e in (cards, notes, stack) if e]
+    print_json(out)
 
 
 def cmd_detail(a) -> None:
@@ -1973,7 +2051,9 @@ def main(argv: list[str] | None = None) -> None:
     x = sub.add_parser("brief"); x.add_argument("--hook", action="store_true"); x.add_argument("--json", action="store_true")
     x.add_argument("--max-chars", type=int, default=None, help="cap the brief (default with --hook: 9000, about 2,300 tokens)")
     x.set_defaults(fn=cmd_brief)
-    x = sub.add_parser("tickets"); x.add_argument("ids", nargs="*"); x.add_argument("--all", action="store_true"); x.set_defaults(fn=cmd_tickets)
+    x = sub.add_parser("tickets"); x.add_argument("ids", nargs="*"); x.add_argument("--all", action="store_true")
+    x.add_argument("--board", action="store_true", help="every card the tracker has, with its column and open blockers")
+    x.set_defaults(fn=cmd_tickets)
     x = sub.add_parser("prepare"); x.add_argument("ids", nargs="+"); x.add_argument("--force", action="store_true"); x.set_defaults(fn=cmd_prepare)
     x = sub.add_parser("run"); x.add_argument("ids", nargs="*"); x.add_argument("--plan", action="store_true")
     x.add_argument("--force", action="store_true"); x.add_argument("--resume"); x.add_argument("--detach", action="store_true")
@@ -1996,6 +2076,9 @@ def main(argv: list[str] | None = None) -> None:
     x = sub.add_parser("factory", help="the board, past runs and the ship list as JSON")
     x.add_argument("--json", action="store_true", help="the default; accepted for symmetry with status")
     x.set_defaults(fn=cmd_factory)
+    x = sub.add_parser("board", help="the board as JSON (board-1): columns, cards, jobs, what needs you, actions")
+    x.add_argument("--json", action="store_true", help="the default; accepted for symmetry with status")
+    x.set_defaults(fn=cmd_board)
     x = sub.add_parser("serve", help="the live dashboard in the browser, on this machine only")
     x.add_argument("--port", type=int, help="this port, or fail (default: the usual one, else any free one)")
     x.add_argument("--no-open", action="store_true", help="print the address, don't open the browser")

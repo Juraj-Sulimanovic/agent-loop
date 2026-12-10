@@ -785,6 +785,10 @@ class Action:
     confirm: Callable[[Context], str] | None  # None: it changes nothing, so it runs on the first press
     argv: Callable[[Context], list[str]]
     done: Callable[[Context, str], str]  # the notice after it ran, from its output
+    # The board's wording (boardmodel): the one sentence that says what will happen, asked before it
+    # runs, and why it can't run here. Both are safe to call when the action does not apply.
+    sentence: Callable[[Context], str] | None = None
+    why_not: Callable[[Context], str] | None = None
 
     def applies(self, c: Context) -> bool:
         if c.screen not in self.screens or (c.screen in RUN_SCREENS and c.snap is None):
@@ -793,7 +797,7 @@ class Action:
 
 
 def _run(c: Context) -> str:
-    return c.snap["runId"]
+    return c.snap["runId"] if c.snap else "the run"
 
 
 def _ref(c: Context) -> str:
@@ -812,50 +816,66 @@ ACTIONS: tuple[Action, ...] = (
            label=lambda c: "stop the run",
            confirm=lambda c: "press x again to stop the run",
            argv=lambda c: ["stop", _run(c)],
-           done=lambda c, out: "Stopping the run"),
+           done=lambda c, out: "Stopping the run",
+           sentence=lambda c: "Stop the run? Agents stop now; every ticket can be resumed later.",
+           why_not=lambda c: "Nothing is running."),
     Action("stop-ticket", "s", RUN_SCREENS, True,
            when=lambda c: c.snap["liveness"] in LIVE and c.target["status"] not in SETTLED,
            label=lambda c: f"stop {_ref(c)}",
            confirm=lambda c: f"press s again to stop {_ref(c)}",
            argv=lambda c: ["stop", _run(c), "--ticket", c.target["id"]],
-           done=lambda c, out: f"Stopping {_ref(c)}"),
+           done=lambda c, out: f"Stopping {_ref(c)}",
+           sentence=lambda c: f"Stop {_ref(c)}? Its agents stop now; it can be resumed later.",
+           why_not=lambda c: "Only a ticket of a live run can be stopped."),
     Action("resume", "r", RUN_SCREENS, False,
            when=lambda c: c.snap["liveness"] == "stopped",
            label=lambda c: "resume",
            confirm=lambda c: f"press r again to resume {_run(c)}",
            argv=lambda c: ["run", "--resume", _run(c), "--detach"],
-           done=lambda c, out: f"Resuming {_run(c)}"),
+           done=lambda c, out: f"Resuming {_run(c)}",
+           sentence=lambda c: f"Resume {_run(c)}? Its unfinished tickets carry on where they stopped.",
+           why_not=lambda c: "Only a stopped run can be resumed."),
     Action("build", "g", RUN_SCREENS, False,
            when=lambda c: c.snap["planOnly"] and c.snap["liveness"] == "finished",
            label=lambda c: "build the plans",
            confirm=lambda c: "press g again to build the planned run",
            argv=lambda c: ["run", "--resume", _run(c), "--build", "--detach"],
-           done=lambda c, out: "Building the planned run"),
+           done=lambda c, out: "Building the planned run",
+           sentence=lambda c: f"Build the plans of {_run(c)}? Each planned ticket goes on to be built and reviewed.",
+           why_not=lambda c: "Only a finished plan-only run can be built."),
     Action("retry-handoff", "t", RUN_SCREENS, True,
            when=lambda c: _handoff_failed(c.target) and c.snap["liveness"] in ("stopped", "finished"),
            label=lambda c: f"retry handoff {_ref(c)}",
            confirm=lambda c: f"press t again to retry the handoff of {_ref(c)}",
            argv=lambda c: ["run", "--resume", _run(c), "--detach"],
-           done=lambda c, out: f"Retrying the handoff of {_ref(c)}"),
+           done=lambda c, out: f"Retrying the handoff of {_ref(c)}",
+           sentence=lambda c: f"Retry the handoff of {_ref(c)}? Only its handoff runs again.",
+           why_not=lambda c: "Only a failed handoff of a run that is over can be retried."),
     Action("mark-ready", "m", RUN_SCREENS, True,
            when=lambda c: c.target["status"] == "needs-human",
            label=lambda c: f"mark {_ref(c)} ready",
            confirm=lambda c: f"press m again to mark {_ref(c)} ready",
            argv=lambda c: ["mark", c.target["id"], "ready"],
-           done=lambda c, out: out.strip() or "Marked ready"),
+           done=lambda c, out: out.strip() or "Marked ready",
+           sentence=lambda c: f"Mark {_ref(c)} ready? Ship takes it as it is.",
+           why_not=lambda c: "Only a ticket that needs you can be marked ready."),
     # the sprint skill's own command: `run <ids> --detach`
     Action("start", "g", BOARD, False,
            when=lambda c: bool(c.chosen),
            label=lambda c: f"start {c.refs}",
            confirm=lambda c: f"press g again to start {c.refs}",
            argv=lambda c: ["run", *c.chosen, "--detach"],
-           done=lambda c, out: f"Starting {c.refs}"),
+           done=lambda c, out: f"Starting {c.refs}",
+           sentence=lambda c: f"Start {c.refs or 'the ready tickets'}? Agents plan, build, review and hand them off.",
+           why_not=lambda c: "No ticket is ready to start."),
     Action("plan", "p", BOARD, False,
            when=lambda c: bool(c.chosen),
            label=lambda c: f"plan {c.refs}",
            confirm=lambda c: f"press p again to plan {c.refs} without building",
            argv=lambda c: ["run", *c.chosen, "--plan", "--detach"],
-           done=lambda c, out: f"Planning {c.refs}"),
+           done=lambda c, out: f"Planning {c.refs}",
+           sentence=lambda c: f"Plan {c.refs or 'the ready tickets'} without building? You can build the plans later.",
+           why_not=lambda c: "No ticket is ready to plan."),
 )
 
 
