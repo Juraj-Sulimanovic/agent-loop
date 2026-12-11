@@ -22,6 +22,14 @@ minor version can change configuration keys, and its entry says how to update.
   ready), only when the board just built offers it for those tickets, under the same local-only
   rules as every other request. `supersprint.py board --inputs` prints what the board reads besides
   the runs.
+- **The dashboard opens on the board.** `supersprint serve` now shows one calm page: a job strip
+  with the run's progress, phase counts and time left (or "Nothing running" and the last outcome),
+  an amber band for everything that needs you with its actions right there, and six columns of
+  cards (backlog, ready, running, needs you, to ship, shipped) with pipeline dots and one status
+  line each. A card opens a drawer with the ticket's pipeline, timeline, findings, failing checks,
+  handoff and text; agents, the diff and the run's log sit behind disclosures. Every action asks
+  first in one sentence, says why when it can't run, and has a key (`?` lists them). The screen
+  page is still there at `/screens` ("Classic view").
 - **`supersprint.py tui`: the dashboard's screens in the terminal**, for tmux and SSH. It shows the
   same screens as `serve`, with the same keys, live. In a narrow terminal it drops cost, then tokens,
   the context bar and the model before it cuts names. It needs Textual (run it with

@@ -65,7 +65,13 @@ it for those tickets (`boardmodel.action_context`), with ticket ids taken from t
 command runs through `screens.run_action`, as the screens' keys do. The page's confirmation is the
 only ask. Its tests are `tests/test_boardview.py` (the session over the board cases, with a fake
 clock and command runner) and `tests/test_dashboard.py` (in process, with the route's safety rules).
-The rule that the page draws any screen generically still holds for the screen tabs.
+
+The page at `/` is the board page, `scripts/web/board.html`, `board.css` and `board.js`: hand-written
+for `board-1` (HTML, CSS and plain JavaScript, no build step), it draws only the fields the board
+has, keeps its cards by ticket id and updates them in place, and runs an action through `/act` after
+its own confirmation. A new field or action is drawn by changing the page. It has a smoke test in
+`tests/test_dashboard.py`; check the page itself by hand in a browser. The rule that the page draws
+any screen generically holds for the screen page at `/screens` and for the TUI only.
 
 `scripts/screens.py` is the screen model: the panel's screens as plain data (rows of cells with
 tones, bars, drop priorities and blocks of long text), behind a `Session` that takes keys, clicks
@@ -78,9 +84,10 @@ ready, and start or plan a sprint from the Board) come from one table, `ACTIONS`
 the keys on offer and the help; they run `supersprint.py` through the session's command runner. It
 never reads files or runs processes itself; its tests (`tests/test_screens.py`) drive a session over
 fixture run folders with a fake clock. `scripts/dashboard.py` is `supersprint.py serve`: a
-standard-library HTTP server on 127.0.0.1 with a per-start token, which serves the hand-written page
+standard-library HTTP server on 127.0.0.1 with a per-start token, which serves the hand-written pages
 in `scripts/web/` (HTML, CSS and plain JavaScript, no build step, nothing loaded from the internet).
-The page draws any screen generically, so new screens are built in `screens.py`, not in the page.
+The screen page (`/screens`) draws any screen generically, so new screens are built in `screens.py`,
+not in the page.
 Keep the wording in `screens.py` in step with `panel/hooks/views.tsx`.
 
 `scripts/tui.py` is `supersprint.py tui`, the second generic renderer: it draws the same screens in a

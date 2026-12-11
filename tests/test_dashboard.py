@@ -1,6 +1,6 @@
 """The web dashboard's server, in process on a free port: refusals, the token, the page, the event
-stream, keys, the board's stream and its actions (`/act`), and the one-server record `serve` reuses. The page's JavaScript has no automated
-test: it draws screens generically and is checked by hand.
+stream, keys, the board's stream and its actions (`/act`), and the one-server record `serve` reuses. The pages'
+JavaScript has no browser test: the board page has a smoke test here, and both are checked by hand.
 
     python3 -m unittest discover -s tests
 """
@@ -150,7 +150,9 @@ class PageTest(Base):
         self.assertEqual(res.getheader("Location"), "/")
         self.assertEqual(res.getheader("Set-Cookie"),
                          f"supersprint-{self.port}={self.server.token}; HttpOnly; SameSite=Strict; Path=/")
-        for path, ctype, needle in (("/", "text/html", b"/dashboard.js"), ("/dashboard.css", "text/css", b"data-drop"),
+        for path, ctype, needle in (("/", "text/html", b"/board.js"), ("/board.css", "text/css", b"--accent"),
+                                    ("/board.js", "text/javascript", b"EventSource"),
+                                    ("/screens", "text/html", b"/dashboard.js"), ("/dashboard.css", "text/css", b"data-drop"),
                                     ("/dashboard.js", "text/javascript", b"EventSource")):
             res, body, _ = self.request("GET", path)
             self.assertEqual(res.status, 200, path)
@@ -330,6 +332,27 @@ class BoardTest(Base):
         res, data, _ = self.request("POST", "/act", {"tab": tab, **body})
         self.assertEqual(res.status, code, data)
         return json.loads(data) if res.getheader("Content-Type", "").startswith("application/json") else {}
+
+    def test_the_page_loads_and_acts_as_the_board_page_does(self):
+        """A smoke test of the board page over the fixture board: it loads, it opens the board's stream,
+        and its confirmed press is the POST to `/act` it sends."""
+        page = self.request("GET", "/")[1].decode()
+        script = self.request("GET", "/board.js")[1].decode()
+        self.assertIn("/board.js", page)
+        self.assertIn("/board.css", page)
+        self.assertIn("<script", page)
+        self.assertNotIn("style=", page)
+        self.assertNotIn("onclick", page)
+        self.assertEqual(self.request("GET", "/board.css")[0].status, 200)
+        for needle in ("view=board", "'/act'", "'/go'"):
+            self.assertIn(needle, script)
+        self.assertNotIn("innerHTML", script)
+        event, res = self.first_event("/events?view=board")
+        self.addCleanup(res.close)
+        self.assertTrue(any(a["id"] == "stop-run" and a["enabled"] for a in event["board"]["actions"]))
+        answer = self.act(event["tab"], action="stop-run", tickets=[])
+        self.assertEqual(self.calls, [["stop", runcase.RUN_ID]])
+        self.assertEqual((answer["ok"], answer["notice"]), (True, {"text": "Stopping the run", "tone": "ok"}))
 
     def test_the_stream_carries_the_board(self):
         event, res = self.first_event("/events?view=board")

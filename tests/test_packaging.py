@@ -48,7 +48,7 @@ class PackagingTest(unittest.TestCase):
 
     def test_the_dashboard_page_ships_and_loads_nothing_from_the_internet(self):
         web = ROOT / "scripts" / "web"
-        names = {"index.html", "dashboard.css", "dashboard.js"}
+        names = {"index.html", "dashboard.css", "dashboard.js", "board.html", "board.css", "board.js"}
         self.assertEqual({p.name for p in web.iterdir() if p.is_file()} & names, names)
         for name in names:
             text = (web / name).read_text()
