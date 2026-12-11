@@ -19,18 +19,21 @@ Safety, because the page can see the code and will be able to act on runs:
 - no CORS headers are ever sent, and the page loads nothing from the internet.
 
 One server per project: its port, token and process id are in `<state>/dashboard.json`, so a
-second `serve` finds the live one. The page (`web/`) renders any screen generically; it gets the
+second `serve` finds the live one. The page at `/` is the board (`web/board.*`, below). The screen
+page at `/screens` (`web/index.html`) renders any screen generically; it gets the
 screen over a server-sent events stream and sends keys, clicks, the filter's text (`/filter`) and
 locations (`/go`, for the browser's back and forward) as small POSTs, each answered with the new
 screen. An action's key runs `supersprint.py` through `cli_runner`, in the project's root, and the
 Board and Ship read `supersprint.py factory` the same way, once for every tab. What is open lives in
 the page's address, so a reload or a second tab opens the stream at it.
 
-A tab opened with `?view=board` gets the board instead (`boardview.BoardSession`): its stream carries
+The board page opens its stream with `?view=board`, and such a tab gets the board instead
+(`boardview.BoardSession`): its stream carries
 `{tab, seq, board, drawer, notice, location}`, where `board` is `board-1`, `drawer` the Detailer's
 detail of the ticket at the location ("ticket/<id>") and `notice` what the last action said. It takes
 `/go` and `/act`; the board's slow inputs come from `supersprint.py board --inputs`, read once for
-every tab. Standard library only.
+every tab. The board page is hand-written for `board-1` and draws only its fields. Standard library
+only.
 """
 
 from __future__ import annotations
@@ -65,7 +68,10 @@ DEFAULT_PORT = 7341
 RECORD = "dashboard.json"
 LOG = "dashboard.log"
 WEB = Path(__file__).resolve().parent / "web"
-STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
+STATIC = {"/": ("board.html", "text/html; charset=utf-8"),
+          "/board.css": ("board.css", "text/css; charset=utf-8"),
+          "/board.js": ("board.js", "text/javascript; charset=utf-8"),
+          "/screens": ("index.html", "text/html; charset=utf-8"),
           "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
           "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8")}
 LIVE_EVERY = 1.0  # seconds between refreshes while the run is live: elapsed times move

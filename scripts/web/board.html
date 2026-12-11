@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>supersprint board</title>
+  <link rel="stylesheet" href="/board.css">
+  <script src="/board.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="project">
+      <h1 id="project">supersprint</h1>
+      <p id="sprint" class="quiet"></p>
+    </div>
+    <div class="top-actions">
+      <div id="actions" class="actions" role="toolbar" aria-label="Board actions"></div>
+      <a class="classic" href="/screens">Classic view</a>
+      <button id="help-button" type="button" class="ghost" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="strip" class="strip" aria-live="polite"><p class="quiet">Connecting…</p></section>
+    <div id="errors" class="errors" hidden></div>
+    <section id="attention" class="attention" aria-label="Needs you" hidden>
+      <h2>Needs you</h2>
+      <ul id="attention-list"></ul>
+    </section>
+    <section id="columns" class="columns" aria-label="Board"></section>
+  </main>
+
+  <aside id="drawer" class="drawer" aria-label="Ticket" hidden>
+    <div class="drawer-head">
+      <div>
+        <p id="drawer-id" class="mono quiet"></p>
+        <h2 id="drawer-title"></h2>
+      </div>
+      <button id="drawer-close" type="button" class="ghost" aria-label="Close">Esc</button>
+    </div>
+    <div id="drawer-actions" class="actions"></div>
+    <div id="drawer-body"></div>
+  </aside>
+
+  <dialog id="confirm" class="sheet">
+    <form method="dialog">
+      <p id="confirm-text"></p>
+      <div class="sheet-buttons">
+        <button value="cancel" type="submit" class="ghost">Cancel</button>
+        <button id="confirm-ok" value="ok" type="submit" class="primary">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="notice" class="notice" role="status" hidden></div>
+
+  <dialog id="help" class="sheet help">
+    <h2>Keys</h2>
+    <table id="help-keys"></table>
+    <form method="dialog"><button type="submit" class="ghost">Close</button></form>
+  </dialog>
+
+  <footer><span id="status" class="quiet"></span></footer>
+</body>
+</html>
